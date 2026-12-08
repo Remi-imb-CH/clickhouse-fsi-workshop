@@ -86,6 +86,18 @@ GROUP BY instrument, ccy
 ORDER BY var_99_m_eur DESC
 LIMIT 10;
 
+--  VaR by risk class, across all desks. A desk mostly carries the risk class of its business
+--  line, but not only: the risk class comes from the risk factor of each trade.
+SELECT
+    dictGet('risk.dict_risk_factor', 'risk_class', rf_id) AS risk_class,
+    count() AS trades,
+    uniqExact(dictGet('risk.dict_book', 'business_line', book_id)) AS business_lines_involved,
+    round(risk_var(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.99) / 1e6, 2) AS var_99_m_eur
+FROM risk.trade_pnl
+WHERE as_of_date = '2026-12-03'
+GROUP BY risk_class
+ORDER BY var_99_m_eur DESC;
+
 --  Top 10 counterparties by standalone VaR (3,000 counterparties, 3,000 summed vectors):
 SELECT
     counterparty_id,
@@ -156,7 +168,8 @@ FROM
 ARRAY JOIN v AS pnl_eur, arrayEnumerate(v) AS scenario
 ORDER BY pnl_eur
 LIMIT 8;
--- What to look for: the five days of the simulated stress week are among the worst scenarios.
+-- What to look for: days of the simulated stress week (end of June, start of July 2026) are among
+-- the worst scenarios.
 
 --  The same worst scenarios, broken down by business line (a pivot: one column per line).
 SELECT

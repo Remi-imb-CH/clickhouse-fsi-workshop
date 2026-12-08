@@ -88,7 +88,7 @@ SELECT
                         * (  0.5 * risk_norm(cityHash64('class', c, a))      -- move common to the risk class
                            + 0.3 * risk_norm(cityHash64('market', a))        -- move common to the whole market
                            + 0.8 * risk_norm(cityHash64('factor', c, k, a))  -- move specific to the factor
-                           - if(a BETWEEN 150 AND 154, 1.5, 0.))             -- the stress week: everything falls
+                           - if(a BETWEEN 150 AND 154, 1.0, 0.))             -- the stress week: everything falls
                        , 6),
              range(1, 264))                                                   AS shocks
 FROM (SELECT number AS c FROM numbers(5)) AS cl
@@ -236,14 +236,16 @@ CREATE OR REPLACE FUNCTION risk_convert AS (v, d, from_ccy, to_ccy) ->
 -- ---------------------------------------------------------------------
 --  Every attribute of a trade is a function of its id, so the same trade always looks the same.
 CREATE OR REPLACE FUNCTION risk_book AS (t) -> toUInt16(1 + floor(200 * pow(risk_unif(cityHash64(t, 'book')), 1.5)));
-CREATE OR REPLACE FUNCTION risk_rf   AS (t) -> toUInt32(((risk_book(t) - 1) % 5) * 100 + 1 + cityHash64(t, 'rf') % 100);
+--  Four trades out of five carry the risk class of their desk; the others carry another one
+--  (an equity desk holds FX risk, a credit desk holds rates risk, and so on).
+CREATE OR REPLACE FUNCTION risk_rf   AS (t) -> toUInt32(if(cityHash64(t, 'cross') % 5 = 0, cityHash64(t, 'class') % 5, (risk_book(t) - 1) % 5) * 100 + 1 + cityHash64(t, 'rf') % 100);
 CREATE OR REPLACE FUNCTION risk_ccy  AS (t) -> ['EUR', 'EUR', 'EUR', 'EUR', 'EUR', 'EUR', 'EUR', 'EUR', 'EUR', 'USD', 'USD', 'USD', 'USD', 'USD', 'USD', 'GBP', 'GBP', 'JPY', 'JPY', 'CHF'][cityHash64(t, 'ccy') % 20 + 1];
 CREATE OR REPLACE FUNCTION risk_instrument AS (t) ->
     [['IRS', 'Swaption', 'Bond', 'Cap/Floor'], ['FX Spot', 'FX Forward', 'FX Option', 'NDF'], ['Equity', 'Equity Option', 'TRS', 'Equity Future'],
      ['Corporate Bond', 'CDS', 'CLN', 'Index CDS'], ['Commodity Swap', 'Commodity Future', 'Commodity Option', 'Commodity Forward']][(risk_book(t) - 1) % 5 + 1][cityHash64(t, 'inst') % 4 + 1];
 --  Sensitivity of the trade to its risk factor (PnL in trade currency for a shock of 1), drifting a little day after day.
 CREATE OR REPLACE FUNCTION risk_delta AS (t, d) ->
-    round(if(cityHash64(t, 'side') % 100 < 55, 1, -1) * exp(9 + 1.2 * risk_norm(cityHash64(t, 'size'))) * (1 + 0.03 * risk_norm(cityHash64(t, toDate(d)))), 2);
+    round(if(cityHash64(t, 'side') % 100 < 52, 1, -1) * exp(6.3 + 1.2 * risk_norm(cityHash64(t, 'size'))) * (1 + 0.03 * risk_norm(cityHash64(t, toDate(d)))), 2);
 --  The PnL vector: for each scenario, delta * (shock of the risk factor + a part specific to the trade).
 CREATE OR REPLACE FUNCTION risk_pnl_vector AS (t, d, delta) ->
     arrayMap((sh, a) -> round(delta * (sh + 0.5 * risk_norm(cityHash64(t, a))), 2),

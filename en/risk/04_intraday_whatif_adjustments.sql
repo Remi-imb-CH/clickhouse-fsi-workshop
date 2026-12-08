@@ -177,7 +177,7 @@ SELECT
 
 -- STEP 5 · Sign-off adjustments: one more row, with an author
 --  Risk control adds a reserve to a book before signing off the day: here, book 17 loses
---  3 million EUR more in each of the five scenarios of the stress week.
+--  150,000 EUR more in each of the five scenarios of the stress week.
 CREATE OR REPLACE TABLE risk.adjustment
 (
     as_of_date  Date            COMMENT 'As-of date the adjustment applies to',
@@ -192,7 +192,7 @@ COMMENT 'Sign-off adjustments: add-on PnL vectors, one row per adjustment. Never
 
 INSERT INTO risk.adjustment (as_of_date, book_id, reason, author, pnl_eur)
 SELECT '2026-12-03', 17, 'Model reserve: stress week under-estimated on FX forwards', 'risk.control',
-       arrayMap(s -> if(dictGet('risk.dict_scenario', 'stress', toUInt16(s + risk_off('2026-12-03'))) = 1, -3000000., 0.), range(1, 261));
+       arrayMap(s -> if(dictGet('risk.dict_scenario', 'stress', toUInt16(s + risk_off('2026-12-03'))) = 1, -150000., 0.), range(1, 261));
 
 --  The signed-off view of the vectors: the engine output plus the adjustments.
 CREATE OR REPLACE VIEW risk.book_vector_signed AS

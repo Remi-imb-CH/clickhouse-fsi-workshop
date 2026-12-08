@@ -18,9 +18,9 @@ CREATE OR REPLACE TABLE risk.var_limit
 ENGINE = MergeTree ORDER BY desk
 COMMENT 'VaR limits per desk.';
 
---  Limits are set from the 2026-12-04 figures, some tight and some loose, rounded to 0.5 million EUR.
+--  Limits are set from the 2026-12-04 figures, some tight and some loose, rounded to 50,000 EUR.
 INSERT INTO risk.var_limit
-SELECT desk, round(v * (0.92 + 0.45 * risk_unif(cityHash64(desk))) / 5e5) * 5e5, '2026-12-04'
+SELECT desk, round(v * (0.92 + 0.45 * risk_unif(cityHash64(desk))) / 5e4) * 5e4, '2026-12-04'
 FROM
 (
     SELECT dictGet('risk.dict_book', 'desk', book_id) AS desk, risk_var(sumForEach(pnl_eur), 0.99) AS v
@@ -56,7 +56,7 @@ GROUP BY legal_entity, business_line, desk;
 
 --  The desks closest to their limit, right now. The intraday feed is still running:
 --  run it twice and the figures move.
-SELECT desk, trades, round(var_eur / 1e6, 2) AS var_99_m, round(limit_eur / 1e6, 1) AS limit_m, limit_used_pct,
+SELECT desk, trades, round(var_eur / 1e6, 2) AS var_99_m, round(limit_eur / 1e6, 2) AS limit_m, limit_used_pct,
        if(limit_used_pct >= 100, 'BREACH', if(limit_used_pct >= 90, 'WARNING', 'ok')) AS status
 FROM risk.desk_report(as_of = '2026-12-04', confidence = 0.99)
 ORDER BY limit_used_pct DESC
