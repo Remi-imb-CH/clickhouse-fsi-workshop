@@ -1,5 +1,5 @@
 -- =====================================================================
---  MARKET RISK ON CLICKHOUSE · 0/5 · Setup: reference data and generators
+--  MARKET RISK ON CLICKHOUSE · 0/6 · Setup: reference data and generators
 -- =====================================================================
 --  Run this file as is (Cmd/Ctrl + Shift + Enter runs everything). About 10 seconds.
 --
@@ -252,7 +252,8 @@ CREATE OR REPLACE FUNCTION risk_pnl_vector AS (t, d, delta) ->
              arraySlice(dictGet('risk.dict_risk_factor', 'shocks', risk_rf(t)), risk_off(d) + 1, 260),
              range(risk_off(d) + 1, risk_off(d) + 261));
 
---  n trades for one as-of date, starting at trade id 10,000,000 + start.
+--  n trades for one as-of date, starting at trade id 10,000,000 + start, already in columns
+--  (the bulk path, used for the large day).
 CREATE OR REPLACE VIEW risk.generate_trades AS
 SELECT
     toDate({as_of:String})                       AS as_of_date,
@@ -264,16 +265,34 @@ SELECT
     risk_rf(trade_id)                            AS rf_id,
     risk_delta(trade_id, as_of_date)             AS delta,
     risk_pnl_vector(trade_id, as_of_date, delta) AS pnl
+FROM numbers_mt({start:UInt64}, {n:UInt64})
+SETTINGS max_block_size = 8192;
+
+
+--  The same trade as the risk engine sends it: one JSON message per trade.
+CREATE OR REPLACE FUNCTION risk_message AS (t, d) ->
+    concat('{"asOfDate":"', toString(toDate(d)), '","tradeId":', toString(t), ',"bookId":', toString(risk_book(t)),
+           ',"counterpartyId":', toString(1 + cityHash64(t, 'cpty') % 3000), ',"instrument":"', risk_instrument(t),
+           '","currency":"', risk_ccy(t), '","riskFactorId":', toString(risk_rf(t)), ',"delta":', toString(risk_delta(t, d)),
+           ',"pnl":', toJSONString(risk_pnl_vector(t, d, risk_delta(t, d))), '}');
+
+--  n engine messages for one as-of date (the streaming path, used for bronze).
+CREATE OR REPLACE VIEW risk.generate_messages AS
+SELECT
+    now()                                                  AS received_at,
+    {run:String}                                           AS run_id,
+    risk_message(10000000 + number, {as_of:String})        AS payload
 FROM numbers({start:UInt64}, {n:UInt64})
 SETTINGS max_block_size = 8192;
 
 
 -- ---------------------------------------------------------------------
---  CHECKPOINT 0/5
+--  CHECKPOINT 0/6
 -- ---------------------------------------------------------------------
 SELECT
     (SELECT count() FROM risk.scenario)     = 263 ? 'OK' : 'KO' AS scenarios_263,
     (SELECT count() FROM risk.risk_factor)  = 500 ? 'OK' : 'KO' AS risk_factors_500,
     (SELECT count() FROM risk.book)         = 200 ? 'OK' : 'KO' AS books_200,
     (SELECT uniqExact(desk) FROM risk.book) = 40  ? 'OK' : 'KO' AS desks_40,
-    (SELECT length(pnl) FROM risk.generate_trades(as_of = '2026-12-03', start = 0, n = 1)) = 260 ? 'OK' : 'KO' AS vector_260;
+    (SELECT length(pnl) FROM risk.generate_trades(as_of = '2026-12-03', start = 0, n = 1)) = 260 ? 'OK' : 'KO' AS vector_260,
+    (SELECT isValidJSON(payload) FROM risk.generate_messages(as_of = '2026-12-03', run = 'TEST', start = 0, n = 1)) ? 'OK' : 'KO' AS message_is_json;

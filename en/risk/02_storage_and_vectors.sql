@@ -1,45 +1,13 @@
 -- =====================================================================
---  MARKET RISK ON CLICKHOUSE · 1/5 · The fact table: one row per trade, one vector per row
+--  MARKET RISK ON CLICKHOUSE · 2/6 · Silver up close: what vectors cost, how they are found
 -- =====================================================================
---  Run query by query (Cmd/Ctrl + Enter). About 15 minutes.
+--  Run query by query (Cmd/Ctrl + Enter). About 10 minutes.
 --
---  Coming from an in-memory cube, this file answers three questions:
---    - where do the PnL vectors live, and what do they cost on disk?
---    - what replaces the datastore references (book, risk factor, FX)?
---    - what replaces the "as-of date" slicing and the daily reload?
+--  The silver table of 1/6 holds 900,000 trade vectors. This file looks at how they are stored:
+--  what they cost on disk, how one as-of date or one book is found, and how the hierarchy is read.
 
 
--- STEP 1 · The fact table
---  One row per trade and as-of date. The 260 scenario PnLs are ONE column of type Array(Float64):
---  a vector, in double precision, exactly as the risk engine produced it.
---  The table is a plain MergeTree. Three decisions matter:
---    PARTITION BY as_of_date   one partition per day: a day is loaded, replaced or dropped as a whole
---    ORDER BY (book_id, ...)   the rows of a book are next to each other on disk
---    book_id only              desk, business line and legal entity are NOT stored in the facts
-CREATE OR REPLACE TABLE risk.trade_pnl
-(
-    as_of_date       Date                    COMMENT 'As-of (cob) date of the risk run',
-    book_id          UInt16                  COMMENT 'Book of the trade. Levels above the book come from risk.dict_book',
-    trade_id         UInt64                  COMMENT 'Trade identifier',
-    counterparty_id  UInt32                  COMMENT 'Counterparty of the trade',
-    instrument       LowCardinality(String)  COMMENT 'Instrument type',
-    ccy              LowCardinality(String)  COMMENT 'Currency of the PnL vector',
-    rf_id            UInt32                  COMMENT 'Main risk factor of the trade, see risk.dict_risk_factor',
-    delta            Float64                 COMMENT 'Sensitivity to the risk factor, in trade currency',
-    pnl              Array(Float64)          COMMENT 'PnL vector in trade currency: 260 scenarios, oldest first' CODEC(ZSTD(1))
-)
-ENGINE = MergeTree
-PARTITION BY as_of_date
-ORDER BY (book_id, trade_id)
-COMMENT 'Trade-level PnL vectors for historical VaR and ES. One row per trade and as-of date.';
-
-
--- STEP 2 · Load three as-of dates: 3 × 300,000 trades = 234 million scenario PnLs
---  Each INSERT computes the vectors, sorts the rows by book, compresses and writes them.
-INSERT INTO risk.trade_pnl SELECT * FROM risk.generate_trades(as_of = '2026-12-01', start = 0, n = 300000);
-INSERT INTO risk.trade_pnl SELECT * FROM risk.generate_trades(as_of = '2026-12-02', start = 0, n = 300000);
-INSERT INTO risk.trade_pnl SELECT * FROM risk.generate_trades(as_of = '2026-12-03', start = 0, n = 300000);
-
+-- STEP 1 · What is in silver
 SELECT as_of_date, count() AS trades, sum(length(pnl)) AS scenario_pnls, uniqExact(book_id) AS books
 FROM risk.trade_pnl
 GROUP BY as_of_date
@@ -47,7 +15,7 @@ ORDER BY as_of_date;
 -- What to look for: 300,000 trades and 78,000,000 scenario PnLs per day, 200 books.
 
 
--- STEP 3 · What the vectors cost on disk
+-- STEP 2 · What the vectors cost on disk
 SELECT
     name                                                   AS column,
     type,
@@ -70,18 +38,18 @@ WHERE database = 'risk' AND table = 'trade_pnl';
 -- divide the sizes by the number of replicas.
 
 
--- STEP 4 · Partitions: the as-of date
+-- STEP 3 · Partitions: the as-of date
 SELECT partition, sum(rows) AS rows, count() AS parts, formatReadableSize(sum(bytes_on_disk)) AS on_disk
 FROM system.parts
 WHERE database = 'risk' AND table = 'trade_pnl' AND active
 GROUP BY partition
 ORDER BY partition;
 -- What to look for: one partition per as-of date. A query with as_of_date = '2026-12-03' does not open
--- the other days. Re-running a day is an atomic swap (ALTER TABLE ... REPLACE PARTITION, used in 4/5),
+-- the other days. Re-running a day is an atomic swap (ALTER TABLE ... REPLACE PARTITION, used in 5/6),
 -- and an old day is removed with ALTER TABLE ... DROP PARTITION, without rewriting anything.
 
 
--- STEP 5 · The primary key: one book out of 200
+-- STEP 4 · The primary key: one book out of 200
 --  a) Everything about one book: ClickHouse reads only the granules of that book.
 SELECT count() AS trades, round(sum(arraySum(pnl)) / 1e6, 2) AS sum_of_all_pnls_m
 FROM risk.trade_pnl
@@ -100,7 +68,7 @@ WHERE as_of_date = '2026-12-03' AND counterparty_id = 42;
 -- read, not the vectors. The ORDER BY is chosen for the most frequent filter: here the book.
 
 
--- STEP 6 · Columns are read independently
+-- STEP 5 · Columns are read independently
 --  a) Attributes only: the vectors are not touched.
 SELECT instrument, count() AS trades, round(sum(abs(delta)) / 1e6, 1) AS gross_delta_m
 FROM risk.trade_pnl
@@ -116,9 +84,9 @@ WHERE as_of_date = '2026-12-03';
 -- What to look for: compare "rows read" and "bytes read" of a) and b) in the query statistics.
 
 
--- STEP 7 · References without joins: dictionaries
---  In the datastore, the trade store references the book store, the risk factor catalogue, the FX
---  rates. Here these small tables are loaded in memory as dictionaries and read with dictGet.
+-- STEP 6 · The hierarchy without joins: dictionaries
+--  Books, risk factors and FX rates are small tables. They are loaded in memory as dictionaries
+--  and read with dictGet: no join, and the facts carry only ids.
 SELECT
     trade_id,
     dictGet('risk.dict_book', 'book', book_id)              AS book,
@@ -145,7 +113,7 @@ WHERE dictIsIn('risk.dict_book_tree', toUInt64(book_id),
 -- is one row in risk.book; the dictionary reloads on its own (LIFETIME), and every query follows.
 
 
--- STEP 8 · A first look at vectors
+-- STEP 7 · A first look at vectors
 --  One trade: its vector, its worst scenario, and the date of that scenario.
 SELECT
     trade_id,
@@ -159,10 +127,24 @@ WHERE as_of_date = '2026-12-03' AND book_id = 17
 ORDER BY var_99 DESC
 LIMIT 5;
 -- What to look for: array functions work on the vector of each row. The measures of the bank are
--- computed in 2/5 on vectors that have first been SUMMED across trades.
+-- computed in 3/6 on vectors that have first been SUMMED across trades.
 
 
--- CHECKPOINT 1/5
+-- STEP 8 · Your turn
+--  a) Which column of silver takes the most space after pnl, and what is its compression ratio?
+--     Hint: the query of step 2.
+--  b) How many granules does ClickHouse read to find the trades of book 150 on 2026-12-02?
+--     Hint: EXPLAIN indexes = 1.
+--  c) Which desk does book 150 belong to, and what is its full path up to the bank?
+--     Hint: dictGet for the desk, dictGetHierarchy for the path.
+--
+--  Solutions:
+--  b) EXPLAIN indexes = 1 SELECT count() FROM risk.trade_pnl WHERE as_of_date = '2026-12-02' AND book_id = 150;
+--  c) SELECT dictGet('risk.dict_book', 'desk', toUInt16(150)),
+--            arrayMap(n -> dictGet('risk.dict_book_tree', 'name', n), dictGetHierarchy('risk.dict_book_tree', toUInt64(150)));
+
+
+-- CHECKPOINT 2/6
 SELECT
     (SELECT count() FROM risk.trade_pnl) = 900000 ? 'OK' : 'KO'                                        AS trades_900k,
     (SELECT uniqExact(partition) FROM system.parts WHERE database = 'risk' AND table = 'trade_pnl' AND active) = 3 ? 'OK' : 'KO' AS partitions_3,

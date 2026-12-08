@@ -1,11 +1,10 @@
 -- =====================================================================
---  MARKET RISK ON CLICKHOUSE · 5/5 · Serving: a semantic layer, limits, entitlements
+--  MARKET RISK ON CLICKHOUSE · 6/6 · Serving: a semantic layer, limits, entitlements
 -- =====================================================================
---  Run query by query. About 10 minutes, then continue with 06_agent.md.
+--  Run query by query. About 10 minutes, then continue with 07_agent.md.
 --
---  A cube exposes named measures and hierarchies to its clients (MDX, Excel, dashboards).
---  With SQL the same contract is a small set of views and functions: clients call them, and the
---  definition of a measure lives in one place.
+--  Clients should not have to know how a measure is computed. The contract is a small set of
+--  views and functions: clients call them, and the definition of a measure lives in one place.
 
 
 -- STEP 1 · VaR limits per desk
@@ -39,7 +38,7 @@ LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(MIN 60 MAX 120);
 
 
 -- STEP 2 · A parameterized view: the desk report
---  The as-of date and the confidence level are parameters, as context values are in a cube.
+--  The as-of date and the confidence level are parameters of the view.
 CREATE OR REPLACE VIEW risk.desk_report AS
 SELECT
     dictGet('risk.dict_book', 'legal_entity', book_id)   AS legal_entity,
@@ -103,7 +102,19 @@ WHERE database = 'risk' AND table = 'book_pnl'
 ORDER BY position;
 
 
--- CHECKPOINT 5/5
+-- STEP 5 · Your turn
+--  a) Which business line has the most desks above 90% of their limit on 2026-12-04?
+--  b) Raise the limit of the most breached desk by 20%, reload the dictionary, and run the
+--     report again: is the desk still in breach?
+--
+--  Solutions:
+--  a) SELECT business_line, countIf(limit_used_pct >= 90) AS desks_above_90
+--     FROM risk.desk_report(as_of = '2026-12-04', confidence = 0.99) GROUP BY business_line ORDER BY desks_above_90 DESC;
+--  b) ALTER TABLE risk.var_limit UPDATE limit_eur = limit_eur * 1.2 WHERE desk = 'EM FX Paris';
+--     SYSTEM RELOAD DICTIONARY risk.dict_var_limit;
+
+
+-- CHECKPOINT 6/6
 SELECT
     (SELECT count() FROM risk.var_limit) = 40 ? 'OK' : 'KO'                                                AS limits_40,
     (SELECT count() FROM risk.desk_report(as_of = '2026-12-04', confidence = 0.99)) = 40 ? 'OK' : 'KO'      AS desk_report_40,
@@ -111,3 +122,4 @@ SELECT
 
 --  When you are done with the workshop:
 --  SYSTEM STOP VIEW risk.intraday_feed;
+--  SYSTEM STOP VIEW risk.kpi_snapshot;

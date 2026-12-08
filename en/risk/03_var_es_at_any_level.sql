@@ -1,11 +1,10 @@
 -- =====================================================================
---  MARKET RISK ON CLICKHOUSE · 2/5 · VaR and ES at any level, in SQL
+--  MARKET RISK ON CLICKHOUSE · 3/6 · VaR and ES at any level, in SQL
 -- =====================================================================
 --  Run query by query. About 25 minutes.
 --
---  In a cube, a VaR measure is a post-processor: the engine sums the PnL vectors of the trades
---  under each cell of the view, then takes a quantile of each summed vector.
---  In SQL these are the same two steps, written explicitly:
+--  The KPIs of 1/6 came from gold. This file goes back to silver, the trade level, to show that
+--  ANY level can be asked on the fly. A VaR at a given level is always two steps:
 --      1. GROUP BY the levels of the view, sumForEach(pnl)   -> one summed vector per cell
 --      2. risk_var(vector, 0.99)                             -> one number per cell
 --  VaR is not additive, so step 2 always comes AFTER step 1. Everything in this file is a
@@ -28,7 +27,7 @@ FROM
     GROUP BY ccy
 );
 -- What to look for: 300,000 vectors converted and summed, then one sort of 260 values.
--- The inner query keeps one vector per currency: it is not needed here, it prepares 3/5.
+-- The inner query keeps one vector per currency: this is exactly what gold stores.
 
 --  The same thing written in one level, for the rest of the file:
 SELECT
@@ -152,8 +151,7 @@ ORDER BY component_var_m DESC;
 
 
 -- STEP 6 · Open the vector: the worst scenarios of the bank
---  In a cube this needs an analysis hierarchy on the scenario. Here the vector is unfolded with
---  ARRAY JOIN: one row per scenario, joined to the scenario calendar.
+--  The vector is unfolded with ARRAY JOIN: one row per scenario, joined to the scenario calendar.
 SELECT
     scenario,
     dictGet('risk.dict_scenario', 'scenario_date', toUInt16(scenario + risk_off('2026-12-03'))) AS scenario_date,
@@ -270,11 +268,34 @@ FROM risk.trade_pnl
 WHERE as_of_date = '2026-12-03'
 GROUP BY business_line
 ORDER BY var_99_m DESC;
--- What to look for: the reporting currency is an argument too (a "context value" in a cube).
+-- What to look for: the reporting currency is an argument too.
 -- The repeated sumForEach(...) is computed once: identical expressions are shared.
 
 
--- CHECKPOINT 2/5
+-- STEP 11 · Your turn
+--  a) The 99% VaR of each desk of the London entity on 2026-12-02, largest first.
+--  b) The three books with the largest 97.5% ES on 2026-12-03, with their desk.
+--  c) The date of the worst scenario of the Equities business line on 2026-12-03, and its loss.
+--  d) The VaR of the bank at 99% for the three as-of dates, in USD.
+--
+--  Solutions:
+--  a) SELECT dictGet('risk.dict_book', 'desk', book_id) AS desk,
+--            round(risk_var(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.99) / 1e6, 2) AS var_99_m
+--     FROM risk.trade_pnl
+--     WHERE as_of_date = '2026-12-02' AND dictGet('risk.dict_book', 'legal_entity', book_id) = 'Atlas CIB London'
+--     GROUP BY desk ORDER BY var_99_m DESC;
+--  b) SELECT dictGet('risk.dict_book', 'book', book_id) AS book, dictGet('risk.dict_book', 'desk', book_id) AS desk,
+--            round(risk_es(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.975) / 1e6, 2) AS es_m
+--     FROM risk.trade_pnl WHERE as_of_date = '2026-12-03' GROUP BY book_id ORDER BY es_m DESC LIMIT 3;
+--  c) WITH (SELECT sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')) FROM risk.trade_pnl
+--           WHERE as_of_date = '2026-12-03' AND dictGet('risk.dict_book', 'business_line', book_id) = 'Equities') AS v
+--     SELECT dictGet('risk.dict_scenario', 'scenario_date', toUInt16(indexOf(v, arrayMin(v)) + risk_off('2026-12-03'))) AS worst_date,
+--            round(arrayMin(v) / 1e6, 2) AS pnl_m_eur;
+--  d) SELECT as_of_date, round(risk_var(sumForEach(risk_convert(pnl, as_of_date, ccy, 'USD')), 0.99) / 1e6, 2) AS var_99_m_usd
+--     FROM risk.trade_pnl GROUP BY as_of_date ORDER BY as_of_date;
+
+
+-- CHECKPOINT 3/6
 --  The components add up to the bank VaR, and the bank VaR is below the sum of the desk VaRs.
 WITH
     (SELECT sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')) FROM risk.trade_pnl WHERE as_of_date = '2026-12-03') AS bank_v

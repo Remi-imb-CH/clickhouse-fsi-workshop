@@ -1,8 +1,8 @@
-# 6 · An agent on top of the risk tables
+# 7 · An agent on top of the risk tables
 
-About 15 minutes, in the ClickHouse Cloud console. The intraday feed of `04_intraday_whatif_adjustments.sql` must still be running.
+About 15 minutes, in the ClickHouse Cloud console. The intraday feed of `05_realtime_whatif_adjustments.sql` must still be running.
 
-The point of this part is not the agent itself. It is that a client which only speaks SQL (an agent, a BI tool, a Python notebook, an in-house front end) gets VaR at any level from the views and functions built in parts 1 to 5, without a cube server in between.
+The point of this part is not the agent itself. It is that a client which only speaks SQL (an agent, a BI tool, a Python notebook, an in-house front end) gets VaR at any level from the views and functions built in parts 1 to 6, without a cube server in between.
 
 ## 1 · Create the agent
 
@@ -29,6 +29,7 @@ How the data is organised
 - risk.desk_report(as_of = '2026-12-04', confidence = 0.99): VaR, ES, limit and limit usage per desk.
 - risk.trade_pnl: trade level (as_of_date, book_id, trade_id, instrument, ccy, pnl in trade currency).
   Use it only to drill into one book, always with a filter on as_of_date and book_id.
+- risk.kpi_history: the bank VaR and ES of 2026-12-04, one row every 10 seconds (ts, trades, var_99_eur, es_975_eur).
 - risk.scenario: the date of each scenario. Scenario s of as-of date d is abs_idx = s + risk_off(d).
 - Read the table and column comments before your first query.
 
@@ -51,7 +52,7 @@ Ask them one by one and read the SQL the agent writes.
 
 **Q1 · What is the 99% VaR and the 97.5% ES of the bank for 2026-12-04, and how many trades are in the run?**
 Ask again a minute later: the trade count has grown and the figures have moved.
-Check: step 1 of `04_intraday_whatif_adjustments.sql`.
+Check: step 1 of `05_realtime_whatif_adjustments.sql`.
 
 **Q2 · Which five desks are closest to their VaR limit today?**
 Check: `SELECT desk, limit_used_pct FROM risk.desk_report(as_of = '2026-12-04', confidence = 0.99) ORDER BY limit_used_pct DESC LIMIT 5`.
@@ -86,7 +87,8 @@ Build an interactive app called "Atlas CIB risk cockpit" for as-of date 2026-12-
    - a table of desks: VaR, limit, limit used (%), coloured above 90% and above 100%;
    - a bar chart of the 260 scenario PnLs of the bank, the worst ten highlighted,
      with a line at minus the VaR;
-   - the sum of the desk VaRs next to the VaR of the selection, as diversification.
+   - the sum of the desk VaRs next to the VaR of the selection, as diversification;
+   - a line chart of the bank VaR over the last 15 minutes, from risk.kpi_history.
 3. Use only the figures you queried. Never add VaR numbers to get a total:
    totals come from your queries.
 ```
@@ -112,6 +114,7 @@ Then type `refresh` a few times: the agent queries again and the app follows the
 
 ```sql
 SYSTEM STOP VIEW risk.intraday_feed;
+SYSTEM STOP VIEW risk.kpi_snapshot;
 ```
 
-In production the agent would connect with a read-only role, and the row policies of part 5 would apply to it as to any other client.
+In production the agent would connect with a read-only role, and the row policies of part 6 would apply to it as to any other client.

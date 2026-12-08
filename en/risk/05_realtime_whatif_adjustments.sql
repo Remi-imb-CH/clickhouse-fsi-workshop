@@ -1,50 +1,78 @@
 -- =====================================================================
---  MARKET RISK ON CLICKHOUSE · 4/5 · Intraday updates, re-runs, what-if and adjustments
+--  MARKET RISK ON CLICKHOUSE · 5/6 · Real time: live KPIs, corrections, re-runs, what-if
 -- =====================================================================
---  Run query by query. About 20 minutes.
+--  Run query by query. About 25 minutes.
 --
---  A cube handles change with transactions and branches: every commit creates a new version
---  (MVCC), and a what-if runs in a branch that leaves the master untouched.
---  ClickHouse has no branches. Change is handled with four simpler tools:
---    - inserts are atomic, and the materialized view keeps the summed vectors up to date
---    - a re-run replaces a whole partition in one atomic step
---    - a what-if is computed at query time, on top of the pre-aggregated vectors
---    - an adjustment is one more row, with its author and its reason
+--  Four things a risk platform must absorb during the day, and how each is done here:
+--    - new trades: messages into bronze; silver and gold follow inside the INSERT
+--    - a correction: a reversal row, or an atomic swap of a whole partition
+--    - a what-if: computed at query time, on top of gold. ClickHouse has no branches
+--    - an adjustment: one more row, with its author and its reason
 
 
--- STEP 1 · Intraday: new trades every 10 seconds
---  A refreshable materialized view plays the role of the risk engine: every 10 seconds it
---  appends 2,000 freshly priced trades to the 2026-12-04 run. Each insert also goes through
---  risk.mv_book_pnl, so the pre-aggregated vectors move with it.
+-- STEP 1 · Real time: 5,000 messages every 10 seconds, through bronze, silver and gold
+--  A refreshable materialized view plays the role of the risk engine: every 10 seconds it sends
+--  5,000 freshly priced trades for 2026-12-04, as JSON messages into bronze.
 CREATE MATERIALIZED VIEW IF NOT EXISTS risk.intraday_feed
-REFRESH EVERY 10 SECOND APPEND TO risk.trade_pnl AS
+REFRESH EVERY 10 SECOND APPEND TO risk.bronze_messages AS
 SELECT
-    toDate('2026-12-04')                              AS as_of_date,
-    risk_book(trade_id)                               AS book_id,
-    30000000 + (toUnixTimestamp(now()) % 1000000) * 2000 + number AS trade_id,
-    toUInt32(1 + cityHash64(trade_id, 'cpty') % 3000) AS counterparty_id,
-    risk_instrument(trade_id)                         AS instrument,
-    risk_ccy(trade_id)                                AS ccy,
-    risk_rf(trade_id)                                 AS rf_id,
-    risk_delta(trade_id, as_of_date)                  AS delta,
-    risk_pnl_vector(trade_id, as_of_date, delta)      AS pnl
-FROM numbers(2000);
+    now()        AS received_at,
+    'INTRADAY'   AS run_id,
+    risk_message(30000000 + (toUnixTimestamp(now()) % 1000000) * 5000 + number, '2026-12-04') AS payload
+FROM numbers(5000);
 
 SYSTEM WAIT VIEW risk.intraday_feed;
 
---  Run this query several times, a few seconds apart.
+--  The KPIs of the bank, live. Run this query several times, a few seconds apart.
 SELECT
     now()                                                 AS asked_at,
     sum(trades)                                           AS trades_in_run,
-    trades_in_run - 2000000                               AS intraday_trades,
+    trades_in_run - 10000000                              AS intraday_trades,
     round(risk_var(sumForEach(pnl_eur), 0.99) / 1e6, 3)   AS var_99_m_eur,
     round(risk_es(sumForEach(pnl_eur), 0.975) / 1e6, 3)   AS es_975_m_eur
 FROM risk.book_vector
 WHERE as_of_date = '2026-12-04';
--- What to look for: the trade count grows by 2,000 every 10 seconds and the measures move, while
--- the query still reads about a thousand rows. Nothing is recomputed from the 2 million trades.
+-- What to look for: the trade count grows by 5,000 every 10 seconds and the measures move, while
+-- the query still reads about a thousand rows. Nothing is recomputed from the 10 million trades.
 
---  The desks that moved the most since the start of the day (intraday trades have ids above 30,000,000):
+--  How fresh is each layer? The age of the last message, and where it is now.
+SELECT
+    (SELECT max(received_at) FROM risk.bronze_messages WHERE run_id = 'INTRADAY')                    AS last_message_received,
+    dateDiff('second', last_message_received, now())                                                 AS seconds_ago,
+    (SELECT count() FROM risk.bronze_messages WHERE run_id = 'INTRADAY')                             AS bronze_intraday,
+    (SELECT count() FROM risk.trade_pnl WHERE as_of_date = '2026-12-04' AND trade_id >= 30000000)    AS silver_intraday,
+    (SELECT sum(trades) FROM risk.book_vector WHERE as_of_date = '2026-12-04') - 10000000            AS gold_intraday;
+-- What to look for: the three counts are equal. A message is in the KPIs as soon as it is received.
+
+--  A KPI history: every 10 seconds, the KPIs of the bank are written to a small table.
+CREATE OR REPLACE TABLE risk.kpi_history
+(
+    ts         DateTime  COMMENT 'When the KPIs were computed',
+    trades     UInt64    COMMENT 'Trades in the 2026-12-04 run at that time',
+    var_99_eur Float64   COMMENT '99% VaR of the bank, in EUR',
+    es_975_eur Float64   COMMENT '97.5% ES of the bank, in EUR',
+    desks_in_breach UInt16 COMMENT 'Number of desks above their VaR limit (0 until limits exist, see 6/6)'
+)
+ENGINE = MergeTree ORDER BY ts
+COMMENT 'GOLD · Intraday history of the bank KPIs for 2026-12-04, one row every 10 seconds.';
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS risk.kpi_snapshot
+REFRESH EVERY 10 SECOND APPEND TO risk.kpi_history AS
+SELECT now() AS ts, sum(trades) AS trades,
+       risk_var(sumForEach(pnl_eur), 0.99) AS var_99_eur, risk_es(sumForEach(pnl_eur), 0.975) AS es_975_eur,
+       toUInt16(0) AS desks_in_breach
+FROM risk.book_vector
+WHERE as_of_date = '2026-12-04';
+
+SYSTEM WAIT VIEW risk.kpi_snapshot;
+
+SELECT ts, trades, round(var_99_eur / 1e6, 3) AS var_99_m, round(es_975_eur / 1e6, 3) AS es_975_m
+FROM risk.kpi_history
+ORDER BY ts DESC
+LIMIT 10;
+-- What to look for: one more row every 10 seconds. This is the curve a dashboard draws.
+
+--  The desks that received the most intraday trades:
 SELECT
     dictGet('risk.dict_book', 'desk', book_id) AS desk,
     count()                                    AS intraday_trades,
@@ -52,13 +80,13 @@ SELECT
 FROM risk.trade_pnl
 WHERE as_of_date = '2026-12-04' AND trade_id >= 30000000
 GROUP BY desk
-ORDER BY var_of_intraday_trades_m DESC
+ORDER BY intraday_trades DESC
 LIMIT 5;
 
 
 -- STEP 2 · Cancelling one trade: a reversal row
---  The pre-aggregated table is a running sum. A trade is taken out by inserting its opposite:
---  the same row with the vector negated. The detail table keeps both rows, which is an audit trail.
+--  Gold is a running sum. A trade is taken out by inserting its opposite into silver: the same
+--  row with the vector negated. Silver keeps both rows, which is an audit trail.
 --  (To amend a trade, insert the reversal and the new version in the same INSERT.)
 INSERT INTO risk.trade_pnl
 SELECT as_of_date, book_id, trade_id, counterparty_id, instrument, ccy, rf_id, -delta, arrayMap(x -> -x, pnl)
@@ -76,7 +104,7 @@ GROUP BY trade_id;
 
 -- STEP 3 · Re-running a whole day: an atomic partition swap
 --  The risk engine re-runs 2026-12-03 (here: the same 300,000 trades plus 5,000 late bookings).
---  The new run is prepared in staging tables, then swapped in. Readers see the old run, then the
+--  The new run is prepared in staging tables for silver and gold, then swapped in. Readers see the old run, then the
 --  new one, never a mix.
 CREATE OR REPLACE TABLE risk.trade_pnl_staging AS risk.trade_pnl;
 CREATE OR REPLACE TABLE risk.book_pnl_staging  AS risk.book_pnl;
@@ -100,7 +128,7 @@ SELECT sum(trades) AS trades, round(risk_var(sumForEach(pnl_eur), 0.99) / 1e6, 3
 FROM risk.book_vector WHERE as_of_date = '2026-12-03';
 -- What to look for: 300,000 trades before, 305,000 after. REPLACE PARTITION does not copy the
 -- data: it attaches the files of the staging partition. The materialized view is not involved,
--- which is why the pre-aggregated partition is swapped too.
+-- which is why the gold partition is swapped too.
 
 
 -- STEP 4 · What-if, at query time
@@ -219,12 +247,28 @@ ORDER BY created_at;
 -- trail is a plain table.
 
 
--- CHECKPOINT 4/5
+-- STEP 6 · Your turn
+--  a) Add a simulation of your own to risk.whatif (for example: remove the desk 'Metals Paris')
+--     and run the what-if query of step 4 again.
+--  b) What is the bank VaR on 2026-12-03 with and without the sign-off adjustment?
+--  c) How much did the bank VaR of 2026-12-04 move in the last two minutes?
+--
+--  Solutions:
+--  a) INSERT INTO risk.whatif (simulation, book_id, scale, author)
+--     SELECT 'Exit Metals Paris', book_id, 0, 'me' FROM risk.book WHERE desk = 'Metals Paris';
+--  b) SELECT (SELECT round(risk_var(sumForEach(pnl_eur), 0.99) / 1e6, 3) FROM risk.book_vector WHERE as_of_date = '2026-12-03') AS engine,
+--            (SELECT round(risk_var(sumForEach(pnl_eur), 0.99) / 1e6, 3) FROM risk.book_vector_signed WHERE as_of_date = '2026-12-03') AS signed_off;
+--  c) SELECT round((argMax(var_99_eur, ts) - argMin(var_99_eur, ts)) / 1e6, 3) AS move_m_eur, count() AS snapshots
+--     FROM risk.kpi_history WHERE ts > now() - INTERVAL 2 MINUTE;
+
+
+-- CHECKPOINT 5/6
 SELECT
     (SELECT sum(trades) FROM risk.book_vector WHERE as_of_date = '2026-12-03') = 305000 ? 'OK' : 'KO'   AS rerun_swapped,
-    (SELECT sum(trades) FROM risk.book_vector WHERE as_of_date = '2026-12-04') > 2000000 ? 'OK' : 'KO'  AS intraday_trades_arrived,
+    (SELECT sum(trades) FROM risk.book_vector WHERE as_of_date = '2026-12-04') > 10000000 ? 'OK' : 'KO' AS intraday_trades_arrived,
     (SELECT count() FROM risk.whatif) > 0 ? 'OK' : 'KO'                                                  AS simulations_stored,
     (SELECT count() FROM risk.adjustment) = 1 ? 'OK' : 'KO'                                              AS adjustment_stored;
 
---  The intraday feed keeps running for 5/5. When you are done with the workshop:
+--  The intraday feed keeps running for 6/6. When you are done with the workshop:
 --  SYSTEM STOP VIEW risk.intraday_feed;
+--  SYSTEM STOP VIEW risk.kpi_snapshot;
