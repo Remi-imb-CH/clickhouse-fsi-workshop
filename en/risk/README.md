@@ -45,13 +45,15 @@ Run them in order in the SQL console of a ClickHouse Cloud service (or any recen
 | File | Time | What it shows |
 |---|---|---|
 | `00_setup.sql` | run as is | Reference data, dictionaries, risk functions, the generators |
-| `01_bronze_silver_gold.sql` | 20 min | The three layers and the two materialized views; 900,000 messages; rejects; the first KPIs from gold |
-| `02_storage_and_vectors.sql` | 10 min | What vectors cost on disk, partitions per as-of date, primary key, dictionaries for the hierarchy |
-| `03_var_es_at_any_level.sql` | 25 min | VaR and ES at any level with `sumForEach`, sub-totals, diversification, incremental and component VaR, scenario drill-down, day-over-day, delta ladder |
-| `04_scale.sql` | 20 min | 10 million trades in one statement; the same questions from silver and from gold, measured from the query log |
-| `05_realtime_whatif_adjustments.sql` | 25 min | Live KPIs on a 10-second feed, reversal rows, atomic re-run of a day, what-if at query time, sign-off adjustments |
-| `06_serving_and_security.sql` | 10 min | Limits, a parameterized view as semantic layer, row policies for entitlements |
-| `07_agent.md` | 15 min | A ClickHouse agent on top of the views, and an app built from one prompt |
+| `01_bronze_silver_gold.sql` | 15 min | The three layers and the two materialized views; 900,000 messages; rejects; the first KPIs from gold |
+| `02_storage_and_vectors.sql` | 5 min | What vectors cost on disk, partitions per as-of date, primary key. Optional: dictionaries, array functions |
+| `03_var_es_at_any_level.sql` | 20 min | VaR and ES at any level with `sumForEach`, sub-totals, diversification, incremental and component VaR, scenario drill-down, window functions (day-over-day, ranking) |
+| `04_scale.sql` | 15 min | 10 million trades in one statement; the same questions from silver and from gold, measured from the query log |
+| `05_realtime_whatif_adjustments.sql` | 20 min | Live KPIs on a 10-second feed, reversal rows, atomic re-run of a day, what-if at query time, sign-off adjustments |
+| `06_serving_and_security.sql` | 10 min | Limits, a parameterized view as semantic layer, `ASOF JOIN` for the limit in force on a date, row policies |
+| `07_agent.md` | optional | A ClickHouse agent on top of the views, and an app built from one prompt |
+
+**Two-hour session:** 85 minutes of hands-on (the times above) and 35 minutes of slides. Steps marked `(optional)` and `07_agent.md` are for afterwards. Start the 10-million-trade `INSERT` of `04_scale.sql` as soon as part 4 begins: it runs for a few minutes.
 
 Every file ends with a "your turn" step (questions, with the solutions below them) and a checkpoint query that prints `OK` for each thing that should be true.
 

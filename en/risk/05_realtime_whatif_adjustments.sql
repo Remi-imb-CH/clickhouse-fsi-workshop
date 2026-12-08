@@ -1,7 +1,7 @@
 -- =====================================================================
 --  MARKET RISK ON CLICKHOUSE · 5/6 · Real time: live KPIs, corrections, re-runs, what-if
 -- =====================================================================
---  Run query by query. About 25 minutes.
+--  Run query by query. About 20 minutes.
 --
 --  Four things a risk platform must absorb during the day, and how each is done here:
 --    - new trades: messages into bronze; silver and gold follow inside the INSERT
@@ -71,6 +71,19 @@ FROM risk.kpi_history
 ORDER BY ts DESC
 LIMIT 10;
 -- What to look for: one more row every 10 seconds. This is the curve a dashboard draws.
+
+--  The same history with window functions: what each snapshot added, and a one-minute average.
+--  (Wait half a minute first, so that the history has a few rows.)
+SELECT
+    ts,
+    trades - lagInFrame(trades, 1, trades) OVER (ORDER BY ts)                                    AS new_trades,
+    round(var_99_eur / 1e6, 3)                                                                   AS var_99_m,
+    round((var_99_eur - lagInFrame(var_99_eur, 1, var_99_eur) OVER (ORDER BY ts)) / 1e3, 1)      AS move_k_eur,
+    round(avg(var_99_eur) OVER (ORDER BY ts ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) / 1e6, 3)  AS avg_last_minute_m
+FROM risk.kpi_history
+ORDER BY ts DESC
+LIMIT 10;
+-- What to look for: 5,000 new trades per row, and the move of the bank VaR they caused.
 
 --  The desks that received the most intraday trades:
 SELECT

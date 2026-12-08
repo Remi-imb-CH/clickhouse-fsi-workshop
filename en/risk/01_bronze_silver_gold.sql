@@ -1,7 +1,7 @@
 -- =====================================================================
 --  MARKET RISK ON CLICKHOUSE · 1/6 · The pipeline: bronze, silver, gold
 -- =====================================================================
---  Run query by query (Cmd/Ctrl + Enter). About 20 minutes.
+--  Run query by query (Cmd/Ctrl + Enter). About 15 minutes.
 --
 --  The risk engine sends one JSON message per trade, with its PnL vector. Three layers:
 --    BRONZE  risk.bronze_messages   the message as received, untouched

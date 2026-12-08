@@ -1,7 +1,7 @@
 -- =====================================================================
 --  MARKET RISK ON CLICKHOUSE · 2/6 · Silver up close: what vectors cost, how they are found
 -- =====================================================================
---  Run query by query (Cmd/Ctrl + Enter). About 10 minutes.
+--  Run query by query (Cmd/Ctrl + Enter). About 5 minutes for steps 1 to 4. Steps 5 to 7 are optional.
 --
 --  The silver table of 1/6 holds 900,000 trade vectors. This file looks at how they are stored:
 --  what they cost on disk, how one as-of date or one book is found, and how the hierarchy is read.
@@ -68,7 +68,7 @@ WHERE as_of_date = '2026-12-03' AND counterparty_id = 42;
 -- read, not the vectors. The ORDER BY is chosen for the most frequent filter: here the book.
 
 
--- STEP 5 · Columns are read independently
+-- STEP 5 · (optional) Columns are read independently
 --  a) Attributes only: the vectors are not touched.
 SELECT instrument, count() AS trades, round(sum(abs(delta)) / 1e6, 1) AS gross_delta_m
 FROM risk.trade_pnl
@@ -84,7 +84,7 @@ WHERE as_of_date = '2026-12-03';
 -- What to look for: compare "rows read" and "bytes read" of a) and b) in the query statistics.
 
 
--- STEP 6 · The hierarchy without joins: dictionaries
+-- STEP 6 · (optional) The hierarchy without joins: dictionaries
 --  Books, risk factors and FX rates are small tables. They are loaded in memory as dictionaries
 --  and read with dictGet: no join, and the facts carry only ids.
 SELECT
@@ -113,7 +113,7 @@ WHERE dictIsIn('risk.dict_book_tree', toUInt64(book_id),
 -- is one row in risk.book; the dictionary reloads on its own (LIFETIME), and every query follows.
 
 
--- STEP 7 · A first look at vectors
+-- STEP 7 · (optional) A first look at vectors
 --  One trade: its vector, its worst scenario, and the date of that scenario.
 SELECT
     trade_id,

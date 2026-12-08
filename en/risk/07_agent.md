@@ -1,6 +1,6 @@
 # 7 · An agent on top of the risk tables
 
-About 15 minutes, in the ClickHouse Cloud console. The intraday feed of `05_realtime_whatif_adjustments.sql` must still be running.
+Optional follow-up, about 15 minutes, in the ClickHouse Cloud console. In a two-hour session the trainer shows it; do it yourself afterwards. The intraday feed of `05_realtime_whatif_adjustments.sql` must still be running.
 
 The point of this part is not the agent itself. It is that a client which only speaks SQL (an agent, a BI tool, a Python notebook, an in-house front end) gets VaR at any level from the views and functions built in parts 1 to 6, without a cube server in between.
 

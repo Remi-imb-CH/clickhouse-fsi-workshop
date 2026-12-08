@@ -1,7 +1,7 @@
 -- =====================================================================
 --  MARKET RISK ON CLICKHOUSE · 3/6 · VaR and ES at any level, in SQL
 -- =====================================================================
---  Run query by query. About 25 minutes.
+--  Run query by query. About 20 minutes. Step 9 is optional.
 --
 --  The KPIs of 1/6 came from gold. This file goes back to silver, the trade level, to show that
 --  ANY level can be asked on the fly. A VaR at a given level is always two steps:
@@ -211,12 +211,13 @@ ORDER BY pnl_in_var_scenario_eur
 LIMIT 10;
 
 
--- STEP 8 · Across as-of dates: day-over-day
---  The as-of date is a column like any other. VaR per business line for the three days, with the move.
+-- STEP 8 · Across dates and across desks: window functions
+--  A window function reads the other rows of the result without collapsing them.
+--  a) Day-over-day. lagInFrame gives the value of the previous as-of date of the same business line.
 SELECT
     business_line,
     as_of_date,
-    round(var_99 / 1e6, 2)                                                                       AS var_99_m,
+    round(var_99 / 1e6, 2)                                                                              AS var_99_m,
     round((var_99 - lagInFrame(var_99) OVER (PARTITION BY business_line ORDER BY as_of_date)) / 1e6, 2) AS change_m
 FROM
 (
@@ -230,8 +231,33 @@ ORDER BY business_line, as_of_date;
 -- What to look for: three days are compared in one query. The first day of each line has no
 -- previous day: its change is the VaR itself.
 
+--  b) Ranking and concentration. Each desk inside its business line: its rank, its share of the
+--     desk VaRs of the line, and the running share from the largest desk down.
+SELECT
+    business_line,
+    desk,
+    round(var_99 / 1e6, 2)                                                           AS var_99_m,
+    rank() OVER (PARTITION BY business_line ORDER BY var_99 DESC)                    AS rank_in_line,
+    round(100 * var_99 / sum(var_99) OVER (PARTITION BY business_line), 1)           AS pct_of_line,
+    round(100 * sum(var_99) OVER (PARTITION BY business_line ORDER BY var_99 DESC
+                                  ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+              / sum(var_99) OVER (PARTITION BY business_line), 1)                    AS running_pct
+FROM
+(
+    SELECT dictGet('risk.dict_book', 'business_line', book_id) AS business_line,
+           dictGet('risk.dict_book', 'desk', book_id)          AS desk,
+           risk_var(sumForEach(pnl_eur), 0.99)                 AS var_99
+    FROM risk.book_vector
+    WHERE as_of_date = '2026-12-03'
+    GROUP BY business_line, desk
+)
+ORDER BY business_line, rank_in_line;
+-- What to look for: the VaR of each desk is computed first, by the GROUP BY; the window functions
+-- then compare the 40 result rows. The shares are shares of the sum of the desk VaRs, not of the
+-- VaR of the line: VaR is not additive.
 
--- STEP 9 · Sensitivities: a delta ladder by tenor
+
+-- STEP 9 · (optional) Sensitivities: a delta ladder by tenor
 --  The same table carries the delta of each trade. A ladder is a pivot on the tenor of the risk factor.
 SELECT
     dictGet('risk.dict_book', 'desk', book_id) AS desk,
@@ -256,27 +282,12 @@ ORDER BY desk;
 -- What to look for: this query never touches the vector column.
 
 
--- STEP 10 · Change a convention without reloading anything
---  The confidence level is an argument, and the measure is a function. 95%, 99% and ES side by side:
-SELECT
-    dictGet('risk.dict_book', 'business_line', book_id) AS business_line,
-    round(risk_var(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.95) / 1e6, 2)  AS var_95_m,
-    round(risk_var(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.99) / 1e6, 2)  AS var_99_m,
-    round(risk_es(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.975) / 1e6, 2)  AS es_975_m,
-    round(risk_var(sumForEach(risk_convert(pnl, as_of_date, ccy, 'USD')), 0.99) / 1e6, 2)  AS var_99_m_usd
-FROM risk.trade_pnl
-WHERE as_of_date = '2026-12-03'
-GROUP BY business_line
-ORDER BY var_99_m DESC;
--- What to look for: the reporting currency is an argument too.
--- The repeated sumForEach(...) is computed once: identical expressions are shared.
-
-
--- STEP 11 · Your turn
+-- STEP 10 · Your turn
 --  a) The 99% VaR of each desk of the London entity on 2026-12-02, largest first.
 --  b) The three books with the largest 97.5% ES on 2026-12-03, with their desk.
 --  c) The date of the worst scenario of the Equities business line on 2026-12-03, and its loss.
 --  d) The VaR of the bank at 99% for the three as-of dates, in USD.
+--  e) The three desks whose 99% VaR moved the most between 2026-12-02 and 2026-12-03.
 --
 --  Solutions:
 --  a) SELECT dictGet('risk.dict_book', 'desk', book_id) AS desk,
@@ -293,6 +304,11 @@ ORDER BY var_99_m DESC;
 --            round(arrayMin(v) / 1e6, 2) AS pnl_m_eur;
 --  d) SELECT as_of_date, round(risk_var(sumForEach(risk_convert(pnl, as_of_date, ccy, 'USD')), 0.99) / 1e6, 2) AS var_99_m_usd
 --     FROM risk.trade_pnl GROUP BY as_of_date ORDER BY as_of_date;
+--  e) SELECT desk, round(var_99 / 1e6, 2) AS var_99_m,
+--            round((var_99 - lagInFrame(var_99) OVER (PARTITION BY desk ORDER BY as_of_date)) / 1e6, 2) AS change_m
+--     FROM (SELECT dictGet('risk.dict_book', 'desk', book_id) AS desk, as_of_date, risk_var(sumForEach(pnl_eur), 0.99) AS var_99
+--           FROM risk.book_vector WHERE as_of_date IN ('2026-12-02', '2026-12-03') GROUP BY desk, as_of_date)
+--     ORDER BY as_of_date DESC, abs(change_m) DESC LIMIT 3;
 
 
 -- CHECKPOINT 3/6

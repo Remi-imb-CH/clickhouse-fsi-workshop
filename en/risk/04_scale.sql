@@ -1,7 +1,7 @@
 -- =====================================================================
 --  MARKET RISK ON CLICKHOUSE · 4/6 · Scale: 10 million trades, 2.6 billion scenario PnLs
 -- =====================================================================
---  Run query by query. About 20 minutes.
+--  Run query by query. About 15 minutes. Step 4 is optional.
 --
 --  So far: 900,000 trades. Here one as-of date receives 10 million trades in one statement,
 --  then the same questions are asked from silver (all the trades) and from gold (the summed
@@ -133,7 +133,7 @@ SETTINGS enable_parallel_replicas = 1, log_comment = 'risk|4 trade-level scan, p
 -- (book_id, ccy, instrument) would serve it.
 
 
--- STEP 4 · Drill-down still reads only what it needs
+-- STEP 4 · (optional) Drill-down still reads only what it needs
 --  From a desk in gold down to the trades of one book in silver: the primary key does the work.
 SELECT trade_id, instrument, ccy, round(risk_var(risk_convert(pnl, as_of_date, ccy, 'EUR'), 0.99)) AS standalone_var_eur
 FROM risk.trade_pnl
