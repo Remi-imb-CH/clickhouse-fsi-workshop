@@ -3,218 +3,257 @@
 -- =====================================================================
 --  Run query by query (Cmd/Ctrl + Enter). About 15 minutes.
 --
---  The risk engine sends one JSON message per trade, with its PnL vector. Three layers:
---    BRONZE  risk.bronze_messages   the message as received, untouched
---    SILVER  risk.trade_pnl         one typed row per trade, the vector as Array(Float64)
---    GOLD    risk.book_pnl          one summed vector per book and currency: what KPIs read
+--  The risk engine publishes one JSON message per position, with its sensitivities and its PnL
+--  vector. Three layers:
+--    BRONZE  cib_risk.position_messages      the message as received, untouched
+--    SILVER  cib_risk.market_risk_positions  one typed row per position, the vector as Array(Float32)
+--    GOLD    cib_risk.book_risk_agg          one summed vector per book and risk class: what KPIs read
 --  Two materialized views link them. They run inside the INSERT: when the INSERT into bronze
 --  returns, silver and gold are already up to date. There is no job and no scheduler.
 
 
 -- STEP 1 · Bronze: the message as received
-CREATE OR REPLACE TABLE risk.bronze_messages
+CREATE OR REPLACE TABLE cib_risk.position_messages
 (
-    received_at  DateTime                COMMENT 'When the message was received',
-    run_id       LowCardinality(String)  COMMENT 'Run of the risk engine that produced the message',
-    payload      String                  COMMENT 'The JSON message, as received' CODEC(ZSTD(3))
+    received_at  DateTime64(3)  COMMENT 'When the message was received',
+    payload      String         COMMENT 'The JSON message, as received' CODEC(ZSTD(3))
 )
 ENGINE = MergeTree
-ORDER BY (run_id, received_at)
-TTL received_at + INTERVAL 30 DAY
-COMMENT 'BRONZE · Raw messages of the risk engine, one per trade. Kept 30 days, so that silver can be rebuilt.';
+ORDER BY received_at
+TTL toDateTime(received_at) + INTERVAL 30 DAY
+COMMENT 'BRONZE · Raw messages of the risk engine, one per position. Kept 30 days, so that silver can be rebuilt.';
 
 --  What one message looks like:
-SELECT substring(payload, 1, 260) AS start_of_one_message, length(payload) AS bytes
-FROM risk.generate_messages(as_of = '2026-12-03', run = 'EOD-2026-12-03', start = 0, n = 1);
+SELECT substring(payload, 1, 420) AS start_of_one_message, length(payload) AS bytes
+FROM cib_risk.generate_messages(as_of = '2026-11-30', first_trade = 1, trades = 1);
 
 
--- STEP 2 · Silver: one typed row per trade
---  The 260 scenario PnLs are ONE column of type Array(Float64): a vector, in double precision.
---    PARTITION BY as_of_date   one partition per day: a day is loaded, replaced or dropped as a whole
---    ORDER BY (book_id, ...)   the trades of a book are next to each other on disk
---    book_id only              desk, business line and legal entity are NOT stored in the facts
-CREATE OR REPLACE TABLE risk.trade_pnl
+-- STEP 2 · Silver: one typed row per position
+--  The hierarchy is stored in the row (LowCardinality columns): no join at query time.
+--  The 250 scenario PnLs are ONE column of type Array(Float32).
+--    PARTITION BY as_of_date     one partition per day: a day is loaded, replaced or dropped as a whole
+--    ORDER BY (date, hierarchy)  the positions of a desk or a book are next to each other on disk
+--    ReplacingMergeTree          the row with the highest version_ts wins for a given sorting key;
+--                                a row with is_deleted = 1 cancels the trade. Part 5 uses it.
+--                                as_of_date is in the key as well as in the partition: FINAL compares
+--                                sorting keys, so the same trade on two dates must be two keys.
+CREATE OR REPLACE TABLE cib_risk.market_risk_positions
 (
-    as_of_date       Date                    COMMENT 'As-of (cob) date of the risk run',
-    book_id          UInt16                  COMMENT 'Book of the trade. Levels above the book come from risk.dict_book',
-    trade_id         UInt64                  COMMENT 'Trade identifier',
-    counterparty_id  UInt32                  COMMENT 'Counterparty of the trade',
-    instrument       LowCardinality(String)  COMMENT 'Instrument type',
-    ccy              LowCardinality(String)  COMMENT 'Currency of the PnL vector',
-    rf_id            UInt32                  COMMENT 'Main risk factor of the trade, see risk.dict_risk_factor',
-    delta            Float64                 COMMENT 'Sensitivity to the risk factor, in trade currency',
-    pnl              Array(Float64)          COMMENT 'PnL vector in trade currency: 260 scenarios, oldest first' CODEC(ZSTD(1))
+    as_of_date         Date                    COMMENT 'As-of (close of business) date of the risk run',
+    legal_entity       LowCardinality(String)  COMMENT 'Booking legal entity, 5 in total',
+    business_line      LowCardinality(String)  COMMENT 'Equities, Rates, FX & Commodities or Credit',
+    desk               LowCardinality(String)  COMMENT 'Trading desk, 20 in total',
+    book               LowCardinality(String)  COMMENT 'Book, 100 in total: one desk in one legal entity',
+    counterparty_id    LowCardinality(String)  COMMENT 'Counterparty, 5,000 in total',
+    trade_id           UInt64                  COMMENT 'Trade identifier',
+    asset_class        LowCardinality(String)  COMMENT 'Equity, Rates, FX, Commodity or Credit',
+    instrument         LowCardinality(String)  COMMENT 'Instrument type',
+    currency           LowCardinality(String)  COMMENT 'Trade currency, 10 in total. All amounts below are in USD',
+    risk_factor_class  LowCardinality(String)  COMMENT 'FRTB risk class of the main risk factor: GIRR, CSR, EQ, FX or COMM',
+    risk_factor_id     UInt16                  COMMENT 'Main risk factor, see cib_risk.risk_factor',
+    notional_usd       Float64                 COMMENT 'Notional in USD',
+    mtm_usd            Float64                 COMMENT 'Mark-to-market in USD',
+    delta_usd          Float64                 COMMENT 'PnL in USD for a +1% move of the risk factor',
+    vega_usd           Float64                 COMMENT 'PnL in USD for +1 point of implied volatility',
+    curvature_usd      Float64                 COMMENT 'PnL in USD of a 1% move that delta does not explain',
+    pnl_vector         Array(Float32)          COMMENT 'PnL in USD under each of the 250 historical 1-day scenarios, oldest first' CODEC(ZSTD(1)),
+    version_ts         DateTime64(3)           COMMENT 'Version of the row: the latest one wins',
+    is_deleted         UInt8                   COMMENT '1 if this version cancels the trade'
 )
-ENGINE = MergeTree
+ENGINE = ReplacingMergeTree(version_ts, is_deleted)
 PARTITION BY as_of_date
-ORDER BY (book_id, trade_id)
-COMMENT 'SILVER · Trade-level PnL vectors for historical VaR and ES. One row per trade and as-of date.';
+ORDER BY (as_of_date, legal_entity, business_line, desk, book, counterparty_id, trade_id)
+COMMENT 'SILVER · Position-level sensitivities and PnL vectors. One current row per trade and as-of date; read with FINAL to ignore replaced versions.';
 
 --  Messages that cannot be used go to a table of their own, with the reason.
-CREATE OR REPLACE TABLE risk.rejected_messages
+CREATE OR REPLACE TABLE cib_risk.rejected_messages
 (
-    received_at  DateTime  COMMENT 'When the message was received',
-    run_id       LowCardinality(String) COMMENT 'Run of the risk engine',
-    reason       String    COMMENT 'Why the message was rejected',
-    payload      String    COMMENT 'The message, as received'
+    received_at  DateTime64(3)  COMMENT 'When the message was received',
+    reason       String         COMMENT 'Why the message was rejected',
+    payload      String         COMMENT 'The message, as received'
 )
 ENGINE = MergeTree ORDER BY received_at
 COMMENT 'Messages rejected between bronze and silver, with the reason.';
 
 --  Bronze -> silver: parse the JSON once into a typed tuple, keep the valid messages.
-CREATE MATERIALIZED VIEW IF NOT EXISTS risk.mv_bronze_to_silver TO risk.trade_pnl AS
+CREATE MATERIALIZED VIEW IF NOT EXISTS cib_risk.mv_bronze_to_silver TO cib_risk.market_risk_positions AS
 SELECT
-    m.asOfDate AS as_of_date, m.bookId AS book_id, m.tradeId AS trade_id, m.counterpartyId AS counterparty_id,
-    m.instrument AS instrument, m.currency AS ccy, m.riskFactorId AS rf_id, m.delta AS delta, m.pnl AS pnl
+    m.as_of_date AS as_of_date, m.legal_entity AS legal_entity, m.business_line AS business_line, m.desk AS desk, m.book AS book,
+    m.counterparty_id AS counterparty_id, m.trade_id AS trade_id, m.asset_class AS asset_class, m.instrument AS instrument,
+    m.currency AS currency, m.risk_factor_class AS risk_factor_class, m.risk_factor_id AS risk_factor_id,
+    m.notional_usd AS notional_usd, m.mtm_usd AS mtm_usd, m.delta_usd AS delta_usd, m.vega_usd AS vega_usd,
+    m.curvature_usd AS curvature_usd, m.pnl_vector AS pnl_vector,
+    received_at AS version_ts, m.is_deleted AS is_deleted
 FROM
 (
-    SELECT JSONExtract(payload, 'Tuple(asOfDate Date, tradeId UInt64, bookId UInt16, counterpartyId UInt32, instrument String, currency String, riskFactorId UInt32, delta Float64, pnl Array(Float64))') AS m
-    FROM risk.bronze_messages
+    SELECT received_at,
+           JSONExtract(payload, 'Tuple(as_of_date Date, legal_entity String, business_line String, desk String, book String, counterparty_id String, trade_id UInt64, asset_class String, instrument String, currency String, risk_factor_class String, risk_factor_id UInt16, notional_usd Float64, mtm_usd Float64, delta_usd Float64, vega_usd Float64, curvature_usd Float64, pnl_vector Array(Float32), is_deleted UInt8)') AS m
+    FROM cib_risk.position_messages
 )
-WHERE length(m.pnl) = 260 AND dictHas('risk.dict_book', m.bookId);
+WHERE length(m.pnl_vector) = 250 AND m.book IN (SELECT book FROM cib_risk.book_ref);
 
 --  Bronze -> rejects: the other messages.
-CREATE MATERIALIZED VIEW IF NOT EXISTS risk.mv_bronze_to_rejects TO risk.rejected_messages AS
+CREATE MATERIALIZED VIEW IF NOT EXISTS cib_risk.mv_bronze_to_rejects TO cib_risk.rejected_messages AS
 SELECT
-    received_at, run_id,
+    received_at,
     multiIf(NOT isValidJSON(payload), 'not valid JSON',
-            length(m.pnl) != 260, concat('vector of ', toString(length(m.pnl)), ' scenarios instead of 260'),
-            'unknown book ' || toString(m.bookId)) AS reason,
+            length(m.pnl_vector) != 250, concat('vector of ', toString(length(m.pnl_vector)), ' scenarios instead of 250'),
+            concat('unknown book: ', m.book)) AS reason,
     payload
 FROM
 (
-    SELECT received_at, run_id, payload,
-           JSONExtract(payload, 'Tuple(bookId UInt16, pnl Array(Float64))') AS m
-    FROM risk.bronze_messages
+    SELECT received_at, payload, JSONExtract(payload, 'Tuple(book String, pnl_vector Array(Float32))') AS m
+    FROM cib_risk.position_messages
 )
-WHERE length(m.pnl) != 260 OR NOT dictHas('risk.dict_book', m.bookId);
+WHERE length(m.pnl_vector) != 250 OR m.book NOT IN (SELECT book FROM cib_risk.book_ref);
 
 
--- STEP 3 · Gold: one summed vector per as-of date, book and currency
+-- STEP 3 · Gold: one summed vector per as-of date, book and risk class
 --  pnl holds an aggregation STATE: the running element-wise sum of the vectors inserted so far.
---  The currency stays in the key, so the FX conversion can still be applied afterwards.
-CREATE OR REPLACE TABLE risk.book_pnl
+--  The sensitivities are plain running sums.
+CREATE OR REPLACE TABLE cib_risk.book_risk_agg
 (
-    as_of_date  Date                                       COMMENT 'As-of date',
-    book_id     UInt16                                     COMMENT 'Book',
-    ccy         LowCardinality(String)                     COMMENT 'Currency of the summed vector',
-    trades      SimpleAggregateFunction(sum, UInt64)       COMMENT 'Number of trades summed',
-    pnl         AggregateFunction(sumForEach, Array(Float64)) COMMENT 'State of the element-wise sum of the PnL vectors. Read with sumForEachMerge(pnl)'
+    as_of_date         Date                                       COMMENT 'As-of date',
+    legal_entity       LowCardinality(String)                     COMMENT 'Booking legal entity',
+    business_line      LowCardinality(String)                     COMMENT 'Business line',
+    desk               LowCardinality(String)                     COMMENT 'Trading desk',
+    book               LowCardinality(String)                     COMMENT 'Book',
+    risk_factor_class  LowCardinality(String)                     COMMENT 'FRTB risk class',
+    trades             SimpleAggregateFunction(sum, Int64)        COMMENT 'Number of live trades',
+    notional_usd       SimpleAggregateFunction(sum, Float64)      COMMENT 'Sum of notionals in USD',
+    mtm_usd            SimpleAggregateFunction(sum, Float64)      COMMENT 'Sum of mark-to-market in USD',
+    delta_usd          SimpleAggregateFunction(sum, Float64)      COMMENT 'Sum of deltas in USD',
+    vega_usd           SimpleAggregateFunction(sum, Float64)      COMMENT 'Sum of vegas in USD',
+    curvature_usd      SimpleAggregateFunction(sum, Float64)      COMMENT 'Sum of curvatures in USD',
+    pnl                AggregateFunction(sumForEach, Array(Float32)) COMMENT 'State of the element-wise sum of the PnL vectors. Read with sumForEachMerge(pnl)'
 )
 ENGINE = AggregatingMergeTree
 PARTITION BY as_of_date
-ORDER BY (book_id, ccy)
-COMMENT 'GOLD · PnL vectors pre-aggregated per book and currency. Maintained by risk.mv_silver_to_gold at insert time.';
+ORDER BY (legal_entity, business_line, desk, book, risk_factor_class)
+COMMENT 'GOLD · Sensitivities and PnL vectors pre-aggregated per book and risk class. Maintained by cib_risk.mv_silver_to_gold at insert time.';
 
 --  Silver -> gold: runs on every block inserted into silver, whoever inserts it.
-CREATE MATERIALIZED VIEW IF NOT EXISTS risk.mv_silver_to_gold TO risk.book_pnl AS
-SELECT as_of_date, book_id, ccy, count() AS trades, sumForEachState(pnl) AS pnl
-FROM risk.trade_pnl
-GROUP BY as_of_date, book_id, ccy;
+--  Gold is a running sum, so a version with is_deleted = 1 is SUBTRACTED. Part 5 comes back to this.
+CREATE MATERIALIZED VIEW IF NOT EXISTS cib_risk.mv_silver_to_gold TO cib_risk.book_risk_agg AS
+SELECT
+    as_of_date, legal_entity, business_line, desk, book, risk_factor_class,
+    sum(if(is_deleted = 1, -1, 1))                                                   AS trades,
+    sum(if(is_deleted = 1, -1, 1) * notional_usd)                                    AS notional_usd,
+    sum(if(is_deleted = 1, -1, 1) * mtm_usd)                                         AS mtm_usd,
+    sum(if(is_deleted = 1, -1, 1) * delta_usd)                                       AS delta_usd,
+    sum(if(is_deleted = 1, -1, 1) * vega_usd)                                        AS vega_usd,
+    sum(if(is_deleted = 1, -1, 1) * curvature_usd)                                   AS curvature_usd,
+    sumForEachState(if(is_deleted = 1, arrayMap(x -> -x, pnl_vector), pnl_vector))   AS pnl
+FROM cib_risk.market_risk_positions
+GROUP BY as_of_date, legal_entity, business_line, desk, book, risk_factor_class;
 
---  A view that hides the plumbing from the clients: one EUR vector per book.
---  Merge the states, convert each currency, sum the five currencies of a book.
-CREATE OR REPLACE VIEW risk.book_vector AS
-SELECT as_of_date, book_id, sum(trades) AS trades, sumForEach(v_eur) AS pnl_eur
+--  A view that hides the plumbing from the clients: one finished vector per book and risk class.
+CREATE OR REPLACE VIEW cib_risk.book_risk AS
+SELECT
+    as_of_date, legal_entity, business_line, desk, book, risk_factor_class,
+    sum(trades)             AS trades,
+    sum(notional_usd)       AS notional_usd,
+    sum(mtm_usd)            AS mtm_usd,
+    sum(delta_usd)          AS delta_usd,
+    sum(vega_usd)           AS vega_usd,
+    sum(curvature_usd)      AS curvature_usd,
+    sumForEachMerge(pnl)    AS pnl_vector
+FROM cib_risk.book_risk_agg
+GROUP BY as_of_date, legal_entity, business_line, desk, book, risk_factor_class;
+
+
+-- STEP 4 · Send a first run: 100,000 messages for 2026-11-30
+--  Only bronze is written to. Silver and gold are filled by the two views, inside this INSERT.
+INSERT INTO cib_risk.position_messages
+SELECT * FROM cib_risk.generate_messages(as_of = '2026-11-30', first_trade = 1, trades = 100000);
+
+SELECT *
 FROM
 (
-    SELECT as_of_date, book_id, ccy, sum(trades) AS trades,
-           risk_convert(sumForEachMerge(pnl), as_of_date, ccy, 'EUR') AS v_eur
-    FROM risk.book_pnl
-    GROUP BY as_of_date, book_id, ccy
+    SELECT '1 · bronze · messages' AS layer, count() AS rows, formatReadableSize(sum(length(payload))) AS detail FROM cib_risk.position_messages
+    UNION ALL
+    SELECT '2 · silver · positions', count(), concat(formatReadableQuantity(sum(length(pnl_vector))), ' scenario PnLs') FROM cib_risk.market_risk_positions
+    UNION ALL
+    SELECT '3 · gold · book vectors', count(), concat(toString(sum(trades)), ' trades summed') FROM cib_risk.book_risk_agg
 )
-GROUP BY as_of_date, book_id;
-
-
--- STEP 4 · Send the first end-of-day run: 300,000 messages
---  One INSERT into bronze. Parsing, validation and the vector sums happen inside it.
-INSERT INTO risk.bronze_messages
-SELECT * FROM risk.generate_messages(as_of = '2026-12-01', run = 'EOD-2026-12-01', start = 0, n = 300000);
-
---  The three layers, right after the INSERT returned:
-SELECT '1 · bronze · messages'      AS layer, count() AS rows, formatReadableSize(sum(length(payload))) AS detail FROM risk.bronze_messages
-UNION ALL
-SELECT '2 · silver · trade vectors' AS layer, count() AS rows, formatReadableQuantity(sum(length(pnl))) || ' scenario PnLs' AS detail FROM risk.trade_pnl
-UNION ALL
-SELECT '3 · gold · book vectors'    AS layer, uniqExact(as_of_date, book_id, ccy) AS rows, toString(sum(trades)) || ' trades summed' AS detail FROM risk.book_pnl
 ORDER BY layer;
--- What to look for: 300,000 messages, 300,000 trade vectors (78 million scenario PnLs), and 1,000
--- book vectors that already contain the 300,000 trades. Nothing was scheduled.
+-- What to look for: 100,000 messages, 100,000 positions, and a few hundred gold rows that
+-- account for the 100,000 trades.
 
 
 -- STEP 5 · The first KPIs, from gold
---  VaR is not additive: the vectors are summed first, then the measure is taken (more in 3/6).
+--  VaR is not additive: sum the vectors of the cell first, then read the measure.
 SELECT
-    sum(trades)                                            AS trades,
-    round(risk_var(sumForEach(pnl_eur), 0.99) / 1e6, 2)    AS var_99_m_eur,
-    round(risk_es(sumForEach(pnl_eur), 0.975) / 1e6, 2)    AS es_975_m_eur
-FROM risk.book_vector
-WHERE as_of_date = '2026-12-01';
+    sum(trades)                                                         AS trades,
+    round(sum(notional_usd) / 1e9, 1)                                   AS notional_bn_usd,
+    round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 2)              AS var_99_m_usd,
+    round(risk_es(sumForEach(pnl_vector), 0.975) / 1e6, 2)              AS es_975_m_usd
+FROM cib_risk.book_risk
+WHERE as_of_date = '2026-11-30';
 
 SELECT
-    dictGet('risk.dict_book', 'business_line', book_id)    AS business_line,
-    sum(trades)                                            AS trades,
-    round(risk_var(sumForEach(pnl_eur), 0.99) / 1e6, 2)    AS var_99_m_eur
-FROM risk.book_vector
-WHERE as_of_date = '2026-12-01'
+    business_line,
+    sum(trades)                                                         AS trades,
+    round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 2)              AS var_99_m_usd,
+    round(sum(delta_usd) / 1e6, 2)                                      AS net_delta_m_usd
+FROM cib_risk.book_risk
+WHERE as_of_date = '2026-11-30'
 GROUP BY business_line
-ORDER BY var_99_m_eur DESC;
--- What to look for: the query statistics. About a thousand rows are read to answer for 300,000 trades.
+ORDER BY var_99_m_usd DESC;
+-- What to look for: both queries read a few hundred rows, not 100,000.
 
 
 -- STEP 6 · Send the next two days, and watch the layers fill
---  Tip: run the "three layers" query of step 4 in a second tab while these run.
-INSERT INTO risk.bronze_messages
-SELECT * FROM risk.generate_messages(as_of = '2026-12-02', run = 'EOD-2026-12-02', start = 0, n = 300000);
+INSERT INTO cib_risk.position_messages
+SELECT * FROM cib_risk.generate_messages(as_of = '2026-12-01', first_trade = 1, trades = 100000);
 
-INSERT INTO risk.bronze_messages
-SELECT * FROM risk.generate_messages(as_of = '2026-12-03', run = 'EOD-2026-12-03', start = 0, n = 300000);
+INSERT INTO cib_risk.position_messages
+SELECT * FROM cib_risk.generate_messages(as_of = '2026-12-02', first_trade = 1, trades = 100000);
 
-SELECT as_of_date, sum(trades) AS trades, round(risk_var(sumForEach(pnl_eur), 0.99) / 1e6, 2) AS var_99_m_eur
-FROM risk.book_vector
+SELECT as_of_date, sum(trades) AS trades, round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 2) AS var_99_m_usd
+FROM cib_risk.book_risk
 GROUP BY as_of_date
 ORDER BY as_of_date;
 
 
 -- STEP 7 · Break it: send messages that should not pass
---  A vector with 259 scenarios, a book that does not exist, and a message that is not JSON.
-INSERT INTO risk.bronze_messages
-SELECT now(), 'TEST', replaceOne(risk_message(99000001, '2026-12-03'), '"pnl":[', '"pnl":[0,0,')    -- 262 scenarios
+INSERT INTO cib_risk.position_messages (received_at, payload)
+SELECT now64(3), 'this is not a JSON message'
 UNION ALL
-SELECT now(), 'TEST', replaceRegexpOne(risk_message(99000002, '2026-12-03'), '"bookId":[0-9]+', '"bookId":999')
+SELECT now64(3), replaceOne(payload, '"book":"', '"book":"Unknown ')
+FROM cib_risk.generate_messages(as_of = '2026-12-02', first_trade = 9000001, trades = 1)
 UNION ALL
-SELECT now(), 'TEST', 'this is not a JSON message';
+SELECT now64(3), replaceOne(payload, '"pnl_vector":[', '"pnl_vector":[0,0,')
+FROM cib_risk.generate_messages(as_of = '2026-12-02', first_trade = 9000002, trades = 1);
 
 SELECT reason, substring(payload, 1, 70) AS start_of_payload
-FROM risk.rejected_messages
+FROM cib_risk.rejected_messages
 ORDER BY reason;
 
 SELECT count() AS silver_rows_for_the_test_trades
-FROM risk.trade_pnl
-WHERE as_of_date = '2026-12-03' AND trade_id IN (99000001, 99000002);
--- What to look for: three rejects, each with its reason, and nothing in silver. Bronze kept the
--- three messages: after a fix, silver can be rebuilt from bronze with an INSERT ... SELECT.
+FROM cib_risk.market_risk_positions
+WHERE trade_id BETWEEN 9000001 AND 9000002;
+-- What to look for: three rejects with their reason, nothing in silver, and bronze still holds
+-- the three messages as they came.
 
 
 -- STEP 8 · Your turn
---  a) How many messages did each run send, and how many megabytes of JSON?
---     Hint: GROUP BY run_id on risk.bronze_messages, sum(length(payload)).
---  b) What is the 97.5% ES of the Paris entity on 2026-12-02?
---     Hint: risk.book_vector, filter on dictGet('risk.dict_book', 'legal_entity', book_id).
---  c) Send one broken message of your own (for example a vector of 10 scenarios) and find
---     the reason it was rejected for.
+--  a) How many positions does each legal entity hold on 2026-12-02? (from gold)
+--  b) The 99% VaR of each desk of the Rates business line on 2026-12-01, largest first.
+--  c) Which trade was rejected for the length of its vector? Read its trade_id from the payload.
 --
 --  Solutions:
---  a) SELECT run_id, count(), formatReadableSize(sum(length(payload))) FROM risk.bronze_messages GROUP BY run_id ORDER BY run_id;
---  b) SELECT round(risk_es(sumForEach(pnl_eur), 0.975) / 1e6, 2) FROM risk.book_vector
---     WHERE as_of_date = '2026-12-02' AND dictGet('risk.dict_book', 'legal_entity', book_id) = 'Atlas CIB Paris';
---  c) INSERT INTO risk.bronze_messages SELECT now(), 'TEST', '{"asOfDate":"2026-12-03","tradeId":99000003,"bookId":17,"pnl":[1,2,3,4,5,6,7,8,9,10]}';
---     SELECT reason FROM risk.rejected_messages ORDER BY received_at DESC LIMIT 1;
+--  a) SELECT legal_entity, sum(trades) AS trades FROM cib_risk.book_risk
+--     WHERE as_of_date = '2026-12-02' GROUP BY legal_entity ORDER BY trades DESC;
+--  b) SELECT desk, round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 2) AS var_99_m_usd FROM cib_risk.book_risk
+--     WHERE as_of_date = '2026-12-01' AND business_line = 'Rates' GROUP BY desk ORDER BY var_99_m_usd DESC;
+--  c) SELECT JSONExtractUInt(payload, 'trade_id') AS trade_id, reason FROM cib_risk.rejected_messages
+--     WHERE reason LIKE 'vector%';
 
 
 -- CHECKPOINT 1/6
 SELECT
-    (SELECT count() FROM risk.bronze_messages WHERE run_id LIKE 'EOD%') = 900000 ? 'OK' : 'KO'   AS bronze_900k,
-    (SELECT count() FROM risk.trade_pnl) = 900000 ? 'OK' : 'KO'                                 AS silver_900k,
-    (SELECT sum(trades) FROM risk.book_vector) = 900000 ? 'OK' : 'KO'                           AS gold_900k,
-    (SELECT count() FROM risk.rejected_messages) >= 3 ? 'OK' : 'KO'                             AS rejects_recorded;
+    (SELECT count() FROM cib_risk.position_messages) >= 300003 ? 'OK' : 'KO'                                AS bronze_300k,
+    (SELECT count() FROM cib_risk.market_risk_positions WHERE trade_id <= 100000) = 300000 ? 'OK' : 'KO'    AS silver_300k,
+    (SELECT sum(trades) FROM cib_risk.book_risk_agg WHERE as_of_date <= '2026-12-01') = 200000 ? 'OK' : 'KO' AS gold_follows,
+    (SELECT count() FROM cib_risk.rejected_messages) >= 3 ? 'OK' : 'KO'                                     AS rejects_recorded;
