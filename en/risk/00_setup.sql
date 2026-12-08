@@ -84,11 +84,10 @@ SELECT
     classes[c + 1]                                                            AS risk_class,
     concat(classes[c + 1], ' factor ', leftPad(toString(k), 3, '0'), ' ', tenors[k % 8 + 1]) AS name,
     tenors[k % 8 + 1]                                                         AS tenor,
-    arrayMap(a -> round(vols[c + 1]
+    arrayMap(a -> round(vols[c + 1] * if(a BETWEEN 150 AND 154, 3., 1.)       -- the stress week: moves three times larger
                         * (  0.5 * risk_norm(cityHash64('class', c, a))      -- move common to the risk class
                            + 0.3 * risk_norm(cityHash64('market', a))        -- move common to the whole market
-                           + 0.8 * risk_norm(cityHash64('factor', c, k, a))  -- move specific to the factor
-                           - if(a BETWEEN 150 AND 154, 1.0, 0.))             -- the stress week: everything falls
+                           + 0.8 * risk_norm(cityHash64('factor', c, k, a))) -- move specific to the factor
                        , 6),
              range(1, 264))                                                   AS shocks
 FROM (SELECT number AS c FROM numbers(5)) AS cl
@@ -244,8 +243,9 @@ CREATE OR REPLACE FUNCTION risk_instrument AS (t) ->
     [['IRS', 'Swaption', 'Bond', 'Cap/Floor'], ['FX Spot', 'FX Forward', 'FX Option', 'NDF'], ['Equity', 'Equity Option', 'TRS', 'Equity Future'],
      ['Corporate Bond', 'CDS', 'CLN', 'Index CDS'], ['Commodity Swap', 'Commodity Future', 'Commodity Option', 'Commodity Forward']][(risk_book(t) - 1) % 5 + 1][cityHash64(t, 'inst') % 4 + 1];
 --  Sensitivity of the trade to its risk factor (PnL in trade currency for a shock of 1), drifting a little day after day.
+--  Each group of books leans slightly long or short (51% / 49%), so desks carry a direction and partly offset each other.
 CREATE OR REPLACE FUNCTION risk_delta AS (t, d) ->
-    round(if(cityHash64(t, 'side') % 100 < 52, 1, -1) * exp(6.3 + 1.2 * risk_norm(cityHash64(t, 'size'))) * (1 + 0.03 * risk_norm(cityHash64(t, toDate(d)))), 2);
+    round(if(cityHash64(t, 'side') % 100 < 50 + if(cityHash64(intDiv(risk_book(t) - 1, 5) % 40, 'desk bias') % 2 = 0, 1, -1), 1, -1) * exp(7.0 + 1.2 * risk_norm(cityHash64(t, 'size'))) * (1 + 0.03 * risk_norm(cityHash64(t, toDate(d)))), 2);
 --  The PnL vector: for each scenario, delta * (shock of the risk factor + a part specific to the trade).
 CREATE OR REPLACE FUNCTION risk_pnl_vector AS (t, d, delta) ->
     arrayMap((sh, a) -> round(delta * (sh + 0.5 * risk_norm(cityHash64(t, a))), 2),

@@ -146,11 +146,11 @@ ENGINE = MergeTree ORDER BY (simulation, book_id)
 COMMENT 'What-if simulations: per simulation, a scaling factor for some books.';
 
 INSERT INTO risk.whatif (simulation, book_id, scale, author)
-SELECT 'Halve Energy Paris', book_id, 0.5, 'workshop' FROM risk.book WHERE desk = 'Energy Paris'
+SELECT 'Halve Equity Derivatives Paris', book_id, 0.5, 'workshop' FROM risk.book WHERE desk = 'Equity Derivatives Paris'
 UNION ALL
-SELECT 'Exit Commodities London', book_id, 0, 'workshop' FROM risk.book WHERE business_line = 'Commodities' AND legal_entity = 'Atlas CIB London'
+SELECT 'Exit Delta One Paris', book_id, 0, 'workshop' FROM risk.book WHERE desk = 'Delta One Paris'
 UNION ALL
-SELECT 'Double EUR Swaps Paris', book_id, 2, 'workshop' FROM risk.book WHERE desk = 'EUR Swaps Paris';
+SELECT 'Double Metals Paris', book_id, 2, 'workshop' FROM risk.book WHERE desk = 'Metals Paris';
 
 --  The base case and the three simulations, side by side, in one query.
 SELECT
@@ -205,7 +205,7 @@ SELECT
 
 -- STEP 5 · Sign-off adjustments: one more row, with an author
 --  Risk control adds a reserve to a book before signing off the day: here, book 17 loses
---  150,000 EUR more in each of the five scenarios of the stress week.
+--  400,000 EUR more in each of the five scenarios of the stress week.
 CREATE OR REPLACE TABLE risk.adjustment
 (
     as_of_date  Date            COMMENT 'As-of date the adjustment applies to',
@@ -220,7 +220,7 @@ COMMENT 'Sign-off adjustments: add-on PnL vectors, one row per adjustment. Never
 
 INSERT INTO risk.adjustment (as_of_date, book_id, reason, author, pnl_eur)
 SELECT '2026-12-03', 17, 'Model reserve: stress week under-estimated on FX forwards', 'risk.control',
-       arrayMap(s -> if(dictGet('risk.dict_scenario', 'stress', toUInt16(s + risk_off('2026-12-03'))) = 1, -150000., 0.), range(1, 261));
+       arrayMap(s -> if(dictGet('risk.dict_scenario', 'stress', toUInt16(s + risk_off('2026-12-03'))) = 1, -400000., 0.), range(1, 261));
 
 --  The signed-off view of the vectors: the engine output plus the adjustments.
 CREATE OR REPLACE VIEW risk.book_vector_signed AS
@@ -248,16 +248,22 @@ ORDER BY created_at;
 
 
 -- STEP 6 · Your turn
---  a) Add a simulation of your own to risk.whatif (for example: remove the desk 'Metals Paris')
+--  a) Add a simulation of your own to risk.whatif (for example: remove the desk 'Securitisation Paris')
 --     and run the what-if query of step 4 again.
---  b) What is the bank VaR on 2026-12-03 with and without the sign-off adjustment?
+--  b) What are the bank VaR and ES on 2026-12-03 with and without the sign-off adjustment?
+--     Which of the two moves, and why?
 --  c) How much did the bank VaR of 2026-12-04 move in the last two minutes?
 --
 --  Solutions:
 --  a) INSERT INTO risk.whatif (simulation, book_id, scale, author)
---     SELECT 'Exit Metals Paris', book_id, 0, 'me' FROM risk.book WHERE desk = 'Metals Paris';
---  b) SELECT (SELECT round(risk_var(sumForEach(pnl_eur), 0.99) / 1e6, 3) FROM risk.book_vector WHERE as_of_date = '2026-12-03') AS engine,
---            (SELECT round(risk_var(sumForEach(pnl_eur), 0.99) / 1e6, 3) FROM risk.book_vector_signed WHERE as_of_date = '2026-12-03') AS signed_off;
+--     SELECT 'Exit Securitisation Paris', book_id, 0, 'me' FROM risk.book WHERE desk = 'Securitisation Paris';
+--  b) SELECT 'engine' AS vectors, round(risk_var(sumForEach(pnl_eur), 0.99) / 1e6, 3) AS var_99_m, round(risk_es(sumForEach(pnl_eur), 0.975) / 1e6, 3) AS es_975_m
+--       FROM risk.book_vector WHERE as_of_date = '2026-12-03'
+--     UNION ALL
+--     SELECT 'signed off', round(risk_var(sumForEach(pnl_eur), 0.99) / 1e6, 3), round(risk_es(sumForEach(pnl_eur), 0.975) / 1e6, 3)
+--       FROM risk.book_vector_signed WHERE as_of_date = '2026-12-03';
+--     The adjustment only changes the stress week. The bank VaR is read on another scenario, so it
+--     does not move; the ES averages the worst scenarios, the stress week included, so it does.
 --  c) SELECT round((argMax(var_99_eur, ts) - argMin(var_99_eur, ts)) / 1e6, 3) AS move_m_eur, count() AS snapshots
 --     FROM risk.kpi_history WHERE ts > now() - INTERVAL 2 MINUTE;
 
