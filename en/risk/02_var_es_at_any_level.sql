@@ -1,0 +1,279 @@
+-- =====================================================================
+--  MARKET RISK ON CLICKHOUSE · 2/5 · VaR and ES at any level, in SQL
+-- =====================================================================
+--  Run query by query. About 25 minutes.
+--
+--  In a cube, a VaR measure is a post-processor: the engine sums the PnL vectors of the trades
+--  under each cell of the view, then takes a quantile of each summed vector.
+--  In SQL these are the same two steps, written explicitly:
+--      1. GROUP BY the levels of the view, sumForEach(pnl)   -> one summed vector per cell
+--      2. risk_var(vector, 0.99)                             -> one number per cell
+--  VaR is not additive, so step 2 always comes AFTER step 1. Everything in this file is a
+--  variation on these two steps.
+--
+--  All measures are in EUR. Vectors are stored in trade currency, so the conversion is a
+--  leaf-level operation: risk_convert multiplies each vector by its own FX rate before the sum.
+
+
+-- STEP 1 · The bank: one vector, two numbers
+SELECT
+    sum(trades)                               AS trades,
+    round(risk_var(sumForEach(v), 0.99) / 1e6, 2)   AS var_99_m_eur,
+    round(risk_es(sumForEach(v), 0.975) / 1e6, 2)   AS es_975_m_eur
+FROM
+(
+    SELECT count() AS trades, sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')) AS v
+    FROM risk.trade_pnl
+    WHERE as_of_date = '2026-12-03'
+    GROUP BY ccy
+);
+-- What to look for: 300,000 vectors converted and summed, then one sort of 260 values.
+-- The inner query keeps one vector per currency: it is not needed here, it prepares 3/5.
+
+--  The same thing written in one level, for the rest of the file:
+SELECT
+    round(risk_var(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.99) / 1e6, 2)  AS var_99_m_eur,
+    round(risk_es(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.975) / 1e6, 2)  AS es_975_m_eur
+FROM risk.trade_pnl
+WHERE as_of_date = '2026-12-03';
+
+
+-- STEP 2 · Any level of the hierarchy: GROUP BY
+--  The levels come from the book dictionary. WITH ROLLUP adds the sub-totals and the grand total,
+--  each one computed from its own summed vector (not by adding the VaRs below it).
+SELECT
+    dictGet('risk.dict_book', 'legal_entity', book_id)   AS legal_entity,
+    dictGet('risk.dict_book', 'business_line', book_id)  AS business_line,
+    count()                                              AS trades,
+    round(risk_var(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.99) / 1e6, 2)  AS var_99_m_eur,
+    round(risk_es(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.975) / 1e6, 2)  AS es_975_m_eur
+FROM risk.trade_pnl
+WHERE as_of_date = '2026-12-03'
+GROUP BY legal_entity, business_line WITH ROLLUP
+ORDER BY legal_entity, business_line;
+-- What to look for: the rows with an empty business_line are the totals per legal entity, the row
+-- with both empty is the bank. Add up the five business lines of Paris: the sum is larger than the
+-- Paris total. The difference is the diversification benefit.
+
+--  Diversification, measured: sum of the desk VaRs against the VaR of the bank.
+SELECT
+    round(sum(desk_var) / 1e6, 2)                         AS sum_of_desk_vars_m,
+    round(risk_var(sumForEach(v), 0.99) / 1e6, 2)         AS bank_var_m,
+    round(100 * (1 - bank_var_m / sum_of_desk_vars_m), 1) AS diversification_pct
+FROM
+(
+    SELECT dictGet('risk.dict_book', 'desk', book_id) AS desk,
+           sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')) AS v,
+           risk_var(v, 0.99) AS desk_var
+    FROM risk.trade_pnl
+    WHERE as_of_date = '2026-12-03'
+    GROUP BY desk
+);
+
+
+-- STEP 3 · Slice and dice on any attribute
+--  Any column or dictionary attribute can be a level: there is no cube schema to redeploy.
+--  VaR by instrument type and currency, for one business line:
+SELECT
+    instrument,
+    ccy,
+    count() AS trades,
+    round(risk_var(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.99) / 1e6, 2) AS var_99_m_eur
+FROM risk.trade_pnl
+WHERE as_of_date = '2026-12-03'
+  AND dictGet('risk.dict_book', 'business_line', book_id) = 'Rates'
+GROUP BY instrument, ccy
+ORDER BY var_99_m_eur DESC
+LIMIT 10;
+
+--  Top 10 counterparties by standalone VaR (3,000 counterparties, 3,000 summed vectors):
+SELECT
+    counterparty_id,
+    count() AS trades,
+    round(risk_var(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.99) / 1e6, 3) AS var_99_m_eur
+FROM risk.trade_pnl
+WHERE as_of_date = '2026-12-03'
+GROUP BY counterparty_id
+ORDER BY var_99_m_eur DESC
+LIMIT 10;
+
+
+-- STEP 4 · Incremental VaR: what does each business line add to the bank?
+--  Incremental VaR of X = VaR(bank) - VaR(bank without X). The vector of "the bank without X" is
+--  the bank vector minus the vector of X: no second pass over the trades.
+WITH
+    bank AS (SELECT sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')) AS v FROM risk.trade_pnl WHERE as_of_date = '2026-12-03')
+SELECT
+    business_line,
+    round(risk_var(v, 0.99) / 1e6, 2)                                                    AS standalone_var_m,
+    round((risk_var(bank_v, 0.99) - risk_var(arrayMap((b, x) -> b - x, bank_v, v), 0.99)) / 1e6, 2) AS incremental_var_m
+FROM
+(
+    SELECT dictGet('risk.dict_book', 'business_line', book_id) AS business_line,
+           sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')) AS v
+    FROM risk.trade_pnl
+    WHERE as_of_date = '2026-12-03'
+    GROUP BY business_line
+) AS lines
+CROSS JOIN (SELECT v AS bank_v FROM bank) AS b
+ORDER BY incremental_var_m DESC;
+-- What to look for: a business line can have a large standalone VaR and a small incremental VaR
+-- when it offsets the rest of the bank.
+
+
+-- STEP 5 · Component VaR: an additive breakdown
+--  Component VaR of X = the PnL of X in the scenario that gives the VaR of the bank.
+--  The components add up exactly to the bank VaR.
+WITH
+    (SELECT risk_var_scenario(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.99)
+     FROM risk.trade_pnl WHERE as_of_date = '2026-12-03') AS var_scenario
+SELECT
+    dictGet('risk.dict_book', 'business_line', book_id)  AS business_line,
+    var_scenario,
+    dictGet('risk.dict_scenario', 'scenario_date', toUInt16(var_scenario + risk_off('2026-12-03'))) AS scenario_date,
+    round(-sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR'))[var_scenario] / 1e6, 2) AS component_var_m
+FROM risk.trade_pnl
+WHERE as_of_date = '2026-12-03'
+GROUP BY business_line WITH TOTALS
+ORDER BY component_var_m DESC;
+-- What to look for: the TOTALS row equals the bank VaR of step 1.
+
+
+-- STEP 6 · Open the vector: the worst scenarios of the bank
+--  In a cube this needs an analysis hierarchy on the scenario. Here the vector is unfolded with
+--  ARRAY JOIN: one row per scenario, joined to the scenario calendar.
+SELECT
+    scenario,
+    dictGet('risk.dict_scenario', 'scenario_date', toUInt16(scenario + risk_off('2026-12-03'))) AS scenario_date,
+    dictGet('risk.dict_scenario', 'stress', toUInt16(scenario + risk_off('2026-12-03')))        AS stress_week,
+    round(pnl_eur / 1e6, 2) AS bank_pnl_m_eur
+FROM
+(
+    SELECT sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')) AS v
+    FROM risk.trade_pnl
+    WHERE as_of_date = '2026-12-03'
+)
+ARRAY JOIN v AS pnl_eur, arrayEnumerate(v) AS scenario
+ORDER BY pnl_eur
+LIMIT 8;
+-- What to look for: the five days of the simulated stress week are among the worst scenarios.
+
+--  The same worst scenarios, broken down by business line (a pivot: one column per line).
+SELECT
+    scenario,
+    dictGet('risk.dict_scenario', 'scenario_date', toUInt16(scenario + risk_off('2026-12-03'))) AS scenario_date,
+    round(sum(pnl_eur) / 1e6, 2)                                   AS bank,
+    round(sumIf(pnl_eur, business_line = 'Rates') / 1e6, 2)        AS rates,
+    round(sumIf(pnl_eur, business_line = 'FX') / 1e6, 2)           AS fx,
+    round(sumIf(pnl_eur, business_line = 'Equities') / 1e6, 2)     AS equities,
+    round(sumIf(pnl_eur, business_line = 'Credit') / 1e6, 2)       AS credit,
+    round(sumIf(pnl_eur, business_line = 'Commodities') / 1e6, 2)  AS commodities
+FROM
+(
+    SELECT dictGet('risk.dict_book', 'business_line', book_id) AS business_line,
+           sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')) AS v
+    FROM risk.trade_pnl
+    WHERE as_of_date = '2026-12-03'
+    GROUP BY business_line
+)
+ARRAY JOIN v AS pnl_eur, arrayEnumerate(v) AS scenario
+GROUP BY scenario
+ORDER BY bank
+LIMIT 5;
+
+
+-- STEP 7 · Drill down to the trades
+--  Which trades of one book lose the most in the VaR scenario of that book?
+--  The filter on book_id uses the primary key: only that book is read.
+WITH
+    (SELECT risk_var_scenario(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.99)
+     FROM risk.trade_pnl WHERE as_of_date = '2026-12-03' AND book_id = 17) AS var_scenario
+SELECT
+    trade_id,
+    instrument,
+    dictGet('risk.dict_risk_factor', 'name', rf_id) AS risk_factor,
+    ccy,
+    round(risk_convert(pnl, as_of_date, ccy, 'EUR')[var_scenario]) AS pnl_in_var_scenario_eur
+FROM risk.trade_pnl
+WHERE as_of_date = '2026-12-03' AND book_id = 17
+ORDER BY pnl_in_var_scenario_eur
+LIMIT 10;
+
+
+-- STEP 8 · Across as-of dates: day-over-day
+--  The as-of date is a column like any other. VaR per business line for the three days, with the move.
+SELECT
+    business_line,
+    as_of_date,
+    round(var_99 / 1e6, 2)                                                                       AS var_99_m,
+    round((var_99 - lagInFrame(var_99) OVER (PARTITION BY business_line ORDER BY as_of_date)) / 1e6, 2) AS change_m
+FROM
+(
+    SELECT dictGet('risk.dict_book', 'business_line', book_id) AS business_line,
+           as_of_date,
+           risk_var(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.99) AS var_99
+    FROM risk.trade_pnl
+    GROUP BY business_line, as_of_date
+)
+ORDER BY business_line, as_of_date;
+-- What to look for: three days are compared in one query. The first day of each line has no
+-- previous day: its change is the VaR itself.
+
+
+-- STEP 9 · Sensitivities: a delta ladder by tenor
+--  The same table carries the delta of each trade. A ladder is a pivot on the tenor of the risk factor.
+SELECT
+    dictGet('risk.dict_book', 'desk', book_id) AS desk,
+    round(sumIf(delta_eur, tenor IN ('1M', '3M', '6M')) / 1e6, 2)  AS up_to_6m,
+    round(sumIf(delta_eur, tenor = '1Y') / 1e6, 2)                 AS t_1y,
+    round(sumIf(delta_eur, tenor = '2Y') / 1e6, 2)                 AS t_2y,
+    round(sumIf(delta_eur, tenor = '5Y') / 1e6, 2)                 AS t_5y,
+    round(sumIf(delta_eur, tenor = '10Y') / 1e6, 2)                AS t_10y,
+    round(sumIf(delta_eur, tenor = '30Y') / 1e6, 2)                AS t_30y,
+    round(sum(delta_eur) / 1e6, 2)                                 AS total_m_eur
+FROM
+(
+    SELECT book_id,
+           dictGet('risk.dict_risk_factor', 'tenor', rf_id) AS tenor,
+           delta * risk_fx(as_of_date, ccy, 'EUR')          AS delta_eur
+    FROM risk.trade_pnl
+    WHERE as_of_date = '2026-12-03'
+      AND dictGet('risk.dict_book', 'business_line', book_id) = 'Rates'
+)
+GROUP BY desk
+ORDER BY desk;
+-- What to look for: this query never touches the vector column.
+
+
+-- STEP 10 · Change a convention without reloading anything
+--  The confidence level is an argument, and the measure is a function. 95%, 99% and ES side by side:
+SELECT
+    dictGet('risk.dict_book', 'business_line', book_id) AS business_line,
+    round(risk_var(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.95) / 1e6, 2)  AS var_95_m,
+    round(risk_var(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.99) / 1e6, 2)  AS var_99_m,
+    round(risk_es(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.975) / 1e6, 2)  AS es_975_m,
+    round(risk_var(sumForEach(risk_convert(pnl, as_of_date, ccy, 'USD')), 0.99) / 1e6, 2)  AS var_99_m_usd
+FROM risk.trade_pnl
+WHERE as_of_date = '2026-12-03'
+GROUP BY business_line
+ORDER BY var_99_m DESC;
+-- What to look for: the reporting currency is an argument too (a "context value" in a cube).
+-- The repeated sumForEach(...) is computed once: identical expressions are shared.
+
+
+-- CHECKPOINT 2/5
+--  The components add up to the bank VaR, and the bank VaR is below the sum of the desk VaRs.
+WITH
+    (SELECT sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')) FROM risk.trade_pnl WHERE as_of_date = '2026-12-03') AS bank_v
+SELECT
+    abs(sum(component) - risk_var(bank_v, 0.99)) < 1 ? 'OK' : 'KO'   AS components_add_up,
+    risk_var(bank_v, 0.99) < sum(desk_var) ? 'OK' : 'KO'             AS diversification,
+    risk_es(bank_v, 0.975) > 0 ? 'OK' : 'KO'                         AS es_positive
+FROM
+(
+    SELECT -sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR'))[risk_var_scenario(bank_v, 0.99)] AS component,
+           risk_var(sumForEach(risk_convert(pnl, as_of_date, ccy, 'EUR')), 0.99) AS desk_var
+    FROM risk.trade_pnl
+    WHERE as_of_date = '2026-12-03'
+    GROUP BY dictGet('risk.dict_book', 'desk', book_id)
+);
