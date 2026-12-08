@@ -1,5 +1,7 @@
 # Market risk on ClickHouse: a workshop for teams who know in-memory cubes
 
+Version française : [fr/risk/README.md](../../fr/risk/README.md).
+
 A hands-on track for engineers and consultants who have built market-risk analytics on an in-memory OLAP cube (ActivePivot / Atoti Server) and want to see how the same workload is modelled, computed and served on ClickHouse.
 
 The workload is the classic "VaR-ES cube": a risk engine produces, for every position and as-of date, its sensitivities and a **PnL vector** (the PnL of the position under each historical scenario). Value-at-Risk and Expected Shortfall are read from the vectors **after** they have been summed to the level the user looks at.
@@ -22,6 +24,20 @@ Everything is generated in SQL inside your own ClickHouse service: nothing to do
 Orders of magnitude at full scope: 8.7 trillion USD of notional, a bank VaR 99% of about 52 to 57 million USD per date, and a diversification benefit of about one third between the 20 desks.
 
 PnL vectors are built from the sensitivities: `delta × shock + curvature × (shock² − typical²) + vega × vol shock`, plus a part specific to the trade. Risk factors of a class move together and all classes share a market component, so vectors are correlated. Two things are simplified: each position has one risk factor, and its PnL is this delta-vega-curvature approximation, not a full revaluation.
+
+## One row, in plain words
+
+One row of `cib_risk.market_risk_positions` is one position: one trade of the bank, as valued on one date.
+
+| | Columns | What it says |
+|---|---|---|
+| Where | `legal_entity`, `business_line`, `desk`, `book`, `counterparty_id` | who holds the trade, and with whom |
+| What | `instrument`, `currency`, `asset_class`, `risk_factor_class` | the kind of contract, and what moves its value most |
+| How big | `notional_usd`, `mtm_usd` | the size of the contract, and what it is worth today |
+| How it reacts | `delta_usd`, `vega_usd`, `curvature_usd` | gain or loss for +1% on the market, for +1 point of volatility, and the non-linear part |
+| What if | `pnl_vector` (250 numbers) | gain or loss if the market moved tomorrow as it did on each of the last 250 business days |
+
+VaR 99% is read from the vectors: sum the vectors of the positions of a desk (or a book, or the bank), then take the 3rd worst of the 250 days. ES 97.5% is the average of the 6 worst.
 
 ## The pipeline
 
