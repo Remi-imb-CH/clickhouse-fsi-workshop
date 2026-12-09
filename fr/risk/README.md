@@ -19,11 +19,11 @@ Le code SQL est identique à la version anglaise ; seuls les commentaires sont t
 | Autres attributs | 5 000 contreparties, 10 devises, instrument, classe d'actifs, classe de risque FRTB, 500 facteurs de risque |
 | Mesures scalaires | `notional_usd`, `mtm_usd`, `delta_usd`, `vega_usd`, `curvature_usd` |
 | Vecteurs de PnL | `Array(Float32)`, 250 scénarios historiques à 1 jour en USD, avec une semaine de stress simulée |
-| Volume | 5 dates ouvrées × 2 000 000 positions = 10 millions de lignes, 2,5 milliards de PnL de scénario, environ 5 Gio sur disque |
+| Volume | 5 dates ouvrées × 1 000 000 positions = 5 millions de lignes, 1,25 milliard de PnL de scénario, environ 2,5 Gio sur disque |
 | Chemin bronze | 3 × 100 000 messages JSON à travers bronze, silver et gold ; puis 2 000 messages toutes les 10 secondes |
-| Changements | 250 000 amendements et annulations en versions de ligne ; un re-run d'une date |
+| Changements | 125 000 amendements et annulations en versions de ligne ; un re-run d'une date |
 
-Ordres de grandeur sur le périmètre complet : 8 700 milliards USD de notionnel, une VaR 99 % de la banque d'environ 52 à 57 millions USD selon la date, et un bénéfice de diversification d'environ un tiers entre les 20 desks.
+Ordres de grandeur sur le périmètre complet : 4 350 milliards USD de notionnel, une VaR 99 % de la banque d'environ 25 à 28 millions USD selon la date, et un bénéfice de diversification d'environ un tiers entre les 20 desks.
 
 Les vecteurs de PnL sont construits à partir des sensibilités : `delta × choc + curvature × (choc² − typique²) + vega × choc de vol`, plus une part propre au trade. Les facteurs de risque d'une classe bougent ensemble et toutes les classes partagent une composante de marché, donc les vecteurs sont corrélés. Deux simplifications : chaque position a un seul facteur de risque, et son PnL est cette approximation delta-vega-curvature, pas une réévaluation complète.
 
@@ -69,12 +69,12 @@ Les deux vues matérialisées s'exécutent dans l'INSERT : quand un INSERT dans 
 | `01_bronze_silver_gold.sql` | 15 min | Les trois couches et les deux vues matérialisées ; 300 000 messages ; les rejets ; les premiers KPIs depuis gold |
 | `02_storage_and_vectors.sql` | 5 min | Ce que coûtent les colonnes sur disque, les partitions par date d'arrêté, la clé de tri. Optionnel : fonctions de tableaux |
 | `03_var_es_at_any_level.sql` | 20 min | VaR et ES à tout niveau avec `sumForEach`, sous-totaux, diversification, VaR incrémentale et composante, ouverture des scénarios, window functions. Optionnel : sensibilités par classe de risque |
-| `04_scale.sql` | 15 min | 10 millions de positions en une instruction ; les mêmes questions depuis silver et depuis gold, mesurées dans le query log |
-| `05_realtime_whatif_adjustments.sql` | 20 min | KPIs live sur un flux de 10 secondes, 250 000 amendements avec `ReplacingMergeTree` et `FINAL`, what-if à la requête. Optionnel : re-run d'une date, ajustements de sign-off |
+| `04_scale.sql` | 15 min | 5 millions de positions, un `INSERT` par date d'arrêté ; les mêmes questions depuis silver et depuis gold, mesurées dans le query log |
+| `05_realtime_whatif_adjustments.sql` | 20 min | KPIs live sur un flux de 10 secondes, 125 000 amendements avec `ReplacingMergeTree` et `FINAL`, what-if à la requête. Optionnel : re-run d'une date, ajustements de sign-off |
 | `06_serving_and_security.sql` | 10 min | Limites, une vue comme couche sémantique, `ASOF JOIN` pour la limite en vigueur à une date, row policies |
 | `07_agent.md` | optionnel | Un agent ClickHouse au-dessus des vues, et une application construite à partir d'un prompt |
 
-**Session de deux heures :** 85 minutes de hands-on (les durées ci-dessus) et 35 minutes de slides. Les étapes marquées `(optionnel)` et `07_agent.md` sont pour après. Lancer l'`INSERT` en masse de `04_scale.sql` dès le début de la partie 4 : il tourne quelques minutes.
+**Session de deux heures :** 85 minutes de hands-on (les durées ci-dessus) et 35 minutes de slides. Les étapes marquées `(optionnel)` et `07_agent.md` sont pour après. Lancer les cinq `INSERT` en masse de `04_scale.sql` dès le début de la partie 4 : chacun tourne moins d'une minute.
 
 Chaque fichier se termine par une étape « à vous » (des questions, avec les solutions en dessous) et une requête de contrôle qui affiche `OK` pour chaque chose qui doit être vraie.
 
@@ -125,7 +125,7 @@ Sources : [DirectQuery sur ClickHouse](https://docs.activeviam.com/engine/java-s
 
 ## Volume
 
-Le périmètre complet fait 10 millions de positions : 2,5 milliards de PnL de scénario et environ 5 Gio, soit à peu près 500 octets par position. Pour aller à 100 millions de lignes et plus, ajouter des dates d'arrêté ou augmenter le nombre de trades par date dans `04_scale.sql` : le générateur et le stockage sont linéaires. Pour 1 000 scénarios au lieu de 250, voir le commentaire au-dessus des générateurs dans `00_setup.sql`.
+Le périmètre complet fait 5 millions de positions : 1,25 milliard de PnL de scénario et environ 2,5 Gio, soit à peu près 500 octets par position. Pour aller à 100 millions de lignes et plus, ajouter des dates d'arrêté ou augmenter le nombre de trades par date dans `04_scale.sql` : le générateur et le stockage sont linéaires. Pour 1 000 scénarios au lieu de 250, voir le commentaire au-dessus des générateurs dans `00_setup.sql`.
 
 ## Conventions utilisées
 

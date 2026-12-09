@@ -17,11 +17,11 @@ Everything is generated in SQL inside your own ClickHouse service: nothing to do
 | Other attributes | 5,000 counterparties, 10 currencies, instrument, asset class, FRTB risk class, 500 risk factors |
 | Scalar measures | `notional_usd`, `mtm_usd`, `delta_usd`, `vega_usd`, `curvature_usd` |
 | PnL vectors | `Array(Float32)`, 250 historical 1-day scenarios in USD, with a simulated stress week |
-| Volume | 5 business dates × 2,000,000 positions = 10 million rows, 2.5 billion scenario PnLs, about 5 GiB on disk |
+| Volume | 5 business dates × 1,000,000 positions = 5 million rows, 1.25 billion scenario PnLs, about 2.5 GiB on disk |
 | Bronze path | 3 × 100,000 JSON messages through bronze, silver and gold; then 2,000 messages every 10 seconds |
-| Changes | 250,000 amendments and cancellations as row versions; one re-run of a date |
+| Changes | 125,000 amendments and cancellations as row versions; one re-run of a date |
 
-Orders of magnitude at full scope: 8.7 trillion USD of notional, a bank VaR 99% of about 52 to 57 million USD per date, and a diversification benefit of about one third between the 20 desks.
+Orders of magnitude at full scope: 4.35 trillion USD of notional, a bank VaR 99% of about 25 to 28 million USD per date, and a diversification benefit of about one third between the 20 desks.
 
 PnL vectors are built from the sensitivities: `delta × shock + curvature × (shock² − typical²) + vega × vol shock`, plus a part specific to the trade. Risk factors of a class move together and all classes share a market component, so vectors are correlated. Two things are simplified: each position has one risk factor, and its PnL is this delta-vega-curvature approximation, not a full revaluation.
 
@@ -67,12 +67,12 @@ Run them in order in the SQL console of a ClickHouse Cloud service (or any recen
 | `01_bronze_silver_gold.sql` | 15 min | The three layers and the two materialized views; 300,000 messages; rejects; the first KPIs from gold |
 | `02_storage_and_vectors.sql` | 5 min | What the columns cost on disk, partitions per as-of date, the sorting key. Optional: array functions |
 | `03_var_es_at_any_level.sql` | 20 min | VaR and ES at any level with `sumForEach`, sub-totals, diversification, incremental and component VaR, scenario drill-down, window functions. Optional: sensitivities by risk class |
-| `04_scale.sql` | 15 min | 10 million positions in one statement; the same questions from silver and from gold, measured from the query log |
-| `05_realtime_whatif_adjustments.sql` | 20 min | Live KPIs on a 10-second feed, 250,000 amendments with `ReplacingMergeTree` and `FINAL`, what-if at query time. Optional: re-run of a date, sign-off adjustments |
+| `04_scale.sql` | 15 min | 5 million positions, one `INSERT` per as-of date; the same questions from silver and from gold, measured from the query log |
+| `05_realtime_whatif_adjustments.sql` | 20 min | Live KPIs on a 10-second feed, 125,000 amendments with `ReplacingMergeTree` and `FINAL`, what-if at query time. Optional: re-run of a date, sign-off adjustments |
 | `06_serving_and_security.sql` | 10 min | Limits, a view as semantic layer, `ASOF JOIN` for the limit in force on a date, row policies |
 | `07_agent.md` | optional | A ClickHouse agent on top of the views, and an app built from one prompt |
 
-**Two-hour session:** 85 minutes of hands-on (the times above) and 35 minutes of slides. Steps marked `(optional)` and `07_agent.md` are for afterwards. Start the bulk `INSERT` of `04_scale.sql` as soon as part 4 begins: it runs for a few minutes.
+**Two-hour session:** 85 minutes of hands-on (the times above) and 35 minutes of slides. Steps marked `(optional)` and `07_agent.md` are for afterwards. Start the five bulk `INSERT` statements of `04_scale.sql` as soon as part 4 begins: each runs for less than a minute.
 
 Every file ends with a "your turn" step (questions, with the solutions below them) and a checkpoint query that prints `OK` for each thing that should be true.
 
@@ -123,7 +123,7 @@ Sources: [DirectQuery on ClickHouse](https://docs.activeviam.com/engine/java-sdk
 
 ## Scale
 
-The full scope is 10 million positions: 2.5 billion scenario PnLs and about 5 GiB, roughly 500 bytes per position. To go to 100 million rows and more, add as-of dates or raise the number of trades per date in `04_scale.sql`: the generator and the storage are linear. For 1,000 scenarios instead of 250, see the comment above the generators in `00_setup.sql`.
+The full scope is 5 million positions: 1.25 billion scenario PnLs and about 2.5 GiB, roughly 500 bytes per position. To go to 100 million rows and more, add as-of dates or raise the number of trades per date in `04_scale.sql`: the generator and the storage are linear. For 1,000 scenarios instead of 250, see the comment above the generators in `00_setup.sql`.
 
 ## Conventions used
 

@@ -243,10 +243,10 @@ CREATE OR REPLACE TABLE cib_risk.adjustment
 ENGINE = MergeTree ORDER BY (as_of_date, book)
 COMMENT 'Sign-off adjustments: add-on PnL vectors, one row per adjustment. Never updated, only added.';
 
---  Une réserve de modèle sur un book : 3 millions USD de perte en plus dans chacun des cinq scénarios de stress.
+--  Une réserve de modèle sur un book : 1,5 million USD de perte en plus dans chacun des cinq scénarios de stress.
 INSERT INTO cib_risk.adjustment (as_of_date, book, risk_factor_class, reason, author, pnl_vector)
 SELECT '2026-12-03', 'G10 FX London', 'FX', 'Model reserve: stress week under-estimated on FX forwards', 'risk.control',
-       arrayMap(s -> toFloat32(if(risk_is_stress(s + risk_off('2026-12-03')) = 1, -3000000, 0)), range(1, 251));
+       arrayMap(s -> toFloat32(if(risk_is_stress(s + risk_off('2026-12-03')) = 1, -1500000, 0)), range(1, 251));
 
 --  La vue validée : la sortie du moteur plus les ajustements, avec la hiérarchie du book.
 CREATE OR REPLACE VIEW cib_risk.book_risk_signed AS
