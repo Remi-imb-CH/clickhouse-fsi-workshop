@@ -159,7 +159,7 @@ CREATE OR REPLACE TABLE cib_risk.book_risk_staging AS cib_risk.book_risk_agg;
 
 --  The new run: the same trades plus 20,000 late bookings.
 INSERT INTO cib_risk.positions_staging
-SELECT untuple(gen_position(number + 1, toDate('2026-11-30'))) FROM numbers_mt(2020000);
+SELECT untuple(p) FROM (SELECT gen_position(number + 1, toDate('2026-11-30')) AS p FROM numbers_mt(2020000));
 
 INSERT INTO cib_risk.book_risk_staging
 SELECT as_of_date, legal_entity, business_line, desk, book, risk_factor_class,
@@ -245,7 +245,7 @@ COMMENT 'Sign-off adjustments: add-on PnL vectors, one row per adjustment. Never
 --  A model reserve on one book: 3 million USD more loss in each of the five stress scenarios.
 INSERT INTO cib_risk.adjustment (as_of_date, book, risk_factor_class, reason, author, pnl_vector)
 SELECT '2026-12-03', 'G10 FX London', 'FX', 'Model reserve: stress week under-estimated on FX forwards', 'risk.control',
-       arrayMap(s -> toFloat32(if(dictGet('cib_risk.dict_scenario', 'stress', toUInt16(s + risk_off('2026-12-03'))) = 1, -3000000, 0)), range(1, 251));
+       arrayMap(s -> toFloat32(if(risk_is_stress(s + risk_off('2026-12-03')) = 1, -3000000, 0)), range(1, 251));
 
 --  The signed-off view: the engine output plus the adjustments, with the hierarchy of the book.
 CREATE OR REPLACE VIEW cib_risk.book_risk_signed AS

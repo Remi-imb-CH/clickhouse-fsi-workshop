@@ -101,7 +101,7 @@ WITH
 SELECT
     business_line,
     s                                                                                              AS var_scenario,
-    dictGet('cib_risk.dict_scenario', 'scenario_date', toUInt16(s + risk_off('2026-12-02')))      AS scenario_date,
+    risk_scenario_date(s + risk_off('2026-12-02'))                                                 AS scenario_date,
     round(-sumForEach(pnl_vector)[s] / 1e6, 2)                                                     AS component_var_m
 FROM cib_risk.market_risk_positions
 WHERE as_of_date = '2026-12-02'
@@ -114,8 +114,8 @@ ORDER BY component_var_m DESC;
 --  ARRAY JOIN transforme le vecteur en lignes : une ligne par scénario.
 SELECT
     scenario,
-    dictGet('cib_risk.dict_scenario', 'scenario_date', toUInt16(scenario + risk_off('2026-12-02'))) AS scenario_date,
-    dictGet('cib_risk.dict_scenario', 'stress', toUInt16(scenario + risk_off('2026-12-02')))        AS stress_week,
+    risk_scenario_date(scenario + risk_off('2026-12-02'))  AS scenario_date,
+    risk_is_stress(scenario + risk_off('2026-12-02'))      AS stress_week,
     round(pnl / 1e6, 2)                                                                              AS bank_pnl_m_usd
 FROM
 (
@@ -130,7 +130,7 @@ LIMIT 8;
 --  Les mêmes scénarios, pivotés par business line :
 SELECT
     scenario,
-    dictGet('cib_risk.dict_scenario', 'scenario_date', toUInt16(scenario + risk_off('2026-12-02'))) AS scenario_date,
+    risk_scenario_date(scenario + risk_off('2026-12-02'))  AS scenario_date,
     round(sum(pnl) / 1e6, 2)                                           AS bank,
     round(sumIf(pnl, business_line = 'Equities') / 1e6, 2)             AS equities,
     round(sumIf(pnl, business_line = 'Rates') / 1e6, 2)                AS rates,
@@ -154,14 +154,16 @@ LIMIT 5;
 WITH
     (SELECT risk_var_scenario(sumForEach(pnl_vector), 0.99) FROM cib_risk.market_risk_positions
       WHERE as_of_date = '2026-12-02' AND book = 'Cash Equities Paris') AS s
-SELECT trade_id, instrument, counterparty_id, currency,
-       dictGet('cib_risk.dict_risk_factor', 'name', risk_factor_id) AS risk_factor,
-       round(delta_usd)      AS delta_usd,
-       round(pnl_vector[s])  AS pnl_in_var_scenario_usd
-FROM cib_risk.market_risk_positions
-WHERE as_of_date = '2026-12-02' AND book = 'Cash Equities Paris'
+SELECT p.trade_id, p.instrument, p.counterparty_id, p.currency,
+       f.name                  AS risk_factor,
+       round(p.delta_usd)      AS delta_usd,
+       round(p.pnl_vector[s])  AS pnl_in_var_scenario_usd
+FROM cib_risk.market_risk_positions AS p
+INNER JOIN cib_risk.risk_factor AS f ON f.risk_factor_id = p.risk_factor_id
+WHERE p.as_of_date = '2026-12-02' AND p.book = 'Cash Equities Paris'
 ORDER BY pnl_in_var_scenario_usd
 LIMIT 10;
+-- À observer : le nom du facteur de risque vient d'une jointure avec la petite table de référence.
 
 
 -- ÉTAPE 8 · Entre les dates et entre les desks : les window functions
@@ -233,9 +235,10 @@ SELECT
     round(sum(delta_usd) / 1e3)                                 AS total_k_usd
 FROM
 (
-    SELECT desk, delta_usd, dictGet('cib_risk.dict_risk_factor', 'tenor', risk_factor_id) AS tenor
-    FROM cib_risk.market_risk_positions
-    WHERE as_of_date = '2026-12-02' AND business_line = 'Rates' AND risk_factor_class = 'GIRR'
+    SELECT p.desk AS desk, p.delta_usd AS delta_usd, f.tenor AS tenor
+    FROM cib_risk.market_risk_positions AS p
+    INNER JOIN cib_risk.risk_factor AS f ON f.risk_factor_id = p.risk_factor_id
+    WHERE p.as_of_date = '2026-12-02' AND p.business_line = 'Rates' AND p.risk_factor_class = 'GIRR'
 )
 GROUP BY desk
 ORDER BY desk;
@@ -257,7 +260,7 @@ ORDER BY desk;
 --     FROM cib_risk.market_risk_positions WHERE as_of_date = '2026-12-02' GROUP BY book ORDER BY es_m DESC LIMIT 3;
 --  c) WITH (SELECT sumForEach(pnl_vector) FROM cib_risk.market_risk_positions
 --           WHERE as_of_date = '2026-12-02' AND business_line = 'Equities') AS v
---     SELECT dictGet('cib_risk.dict_scenario', 'scenario_date', toUInt16(indexOf(v, arrayMin(v)) + risk_off('2026-12-02'))) AS worst_date,
+--     SELECT risk_scenario_date(indexOf(v, arrayMin(v)) + risk_off('2026-12-02')) AS worst_date,
 --            round(arrayMin(v) / 1e6, 2) AS pnl_m_usd;
 --  d) SELECT desk, round(var_99 / 1e6, 3) AS var_99_m,
 --            round((var_99 - lagInFrame(var_99) OVER (PARTITION BY desk ORDER BY as_of_date)) / 1e3, 1) AS change_k_usd

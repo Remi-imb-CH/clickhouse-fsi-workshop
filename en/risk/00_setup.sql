@@ -29,6 +29,13 @@ CREATE OR REPLACE FUNCTION risk_unif AS (h) -> (h % 1000000) / 1000000.;
 --  2026-11-30 -> 0, 2026-12-01 -> 1, ... 2026-12-04 -> 4.
 CREATE OR REPLACE FUNCTION risk_off AS (d) -> toUInt16(dateDiff('day', toDate('2026-11-30'), toDate(d)));
 
+--  The full history holds 254 business days ending 2026-12-03, numbered 1 (oldest) to 254.
+--  Scenario s of a PnL vector for an as-of date with offset o is number s + o of the history.
+--  The business day of a scenario of the history, and whether it is in the simulated stress week:
+CREATE OR REPLACE FUNCTION risk_scenario_date AS (i) ->
+    toDate('2026-12-03') - toUInt16((254 - i) + 2 * intDiv((254 - i) + 1, 5));
+CREATE OR REPLACE FUNCTION risk_is_stress AS (i) -> toUInt8(i BETWEEN 150 AND 154);
+
 --  Historical VaR: the loss at the given confidence level, as a positive number.
 --  Rank = floor((1 - confidence) * N) + 1 on the sorted vector (99% on 250 scenarios = the 3rd worst).
 CREATE OR REPLACE FUNCTION risk_var AS (v, conf) ->
@@ -56,28 +63,36 @@ ENGINE = MergeTree ORDER BY abs_idx
 COMMENT 'Historical scenarios. For an as-of date with offset o (0 for 2026-11-30), scenario s of a PnL vector is abs_idx = s + o.';
 
 INSERT INTO cib_risk.scenario
-SELECT toUInt16(rn) AS abs_idx, d AS scenario_date, toUInt8(rn BETWEEN 150 AND 154) AS stress
-FROM
-(
-    SELECT d, row_number() OVER (ORDER BY d) AS rn
-    FROM (SELECT toDate('2026-12-03') - number AS d FROM numbers(400) WHERE toDayOfWeek(d) <= 5 ORDER BY d DESC LIMIT 254)
-);
-
-CREATE OR REPLACE DICTIONARY cib_risk.dict_scenario
-(
-    abs_idx UInt16, scenario_date Date, stress UInt8
-)
-PRIMARY KEY abs_idx
-SOURCE(CLICKHOUSE(DATABASE 'cib_risk' TABLE 'scenario'))
-LAYOUT(FLAT()) LIFETIME(0);
+SELECT toUInt16(number + 1), risk_scenario_date(number + 1), risk_is_stress(number + 1)
+FROM numbers(254);
 
 
 -- ---------------------------------------------------------------------
 --  3 · Risk factors and their scenario shocks
 -- ---------------------------------------------------------------------
---  500 risk factors in the five risk classes of FRTB. A shock is a 1-day move in percent.
---  Factors of a class move together (a class component), all classes share a market component,
---  and implied volatility moves against the market. This is what makes PnL vectors correlated.
+--  500 risk factors in the five risk classes of FRTB: class c (0 GIRR, 1 CSR, 2 EQ, 3 FX, 4 COMM)
+--  and number k (1 to 100) give the risk factor id c * 100 + k.
+--  A shock is the 1-day move of a factor, in percent, on day i of the history. Factors of a
+--  class move together (a class component), all classes share a market component, and implied
+--  volatility moves against the market. This is what makes PnL vectors correlated.
+
+--  The market component: the stress week is a sell-off.
+CREATE OR REPLACE FUNCTION risk_market_move AS (i) ->
+    if(i BETWEEN 150 AND 154, -1.5 - abs(risk_norm(cityHash64('market', toUInt8(i)))), risk_norm(cityHash64('market', toUInt8(i))));
+
+--  Typical 1-day move of a factor of class c, in percent.
+CREATE OR REPLACE FUNCTION risk_daily_vol AS (c) -> [0.5, 0.9, 1.3, 0.6, 1.7][c + 1];
+
+--  The shock of factor (c, k) on day i: class component + market component + its own part.
+CREATE OR REPLACE FUNCTION risk_shock AS (c, k, i) ->
+    toFloat32(round(risk_daily_vol(c) * (  0.60 * risk_norm(cityHash64('class', toUInt64(c), toUInt8(i)))
+                                         + 0.45 * risk_market_move(i)
+                                         + 0.66 * risk_norm(cityHash64('factor', toUInt64(c), toUInt64(k), toUInt8(i)))), 4));
+
+--  The move of implied volatility for class c on day i, in vol points.
+CREATE OR REPLACE FUNCTION risk_vol_shock AS (c, i) ->
+    toFloat32(round(-0.7 * risk_market_move(i) + 0.7 * risk_norm(cityHash64('vol', toUInt64(c), toUInt8(i))), 4));
+
 CREATE OR REPLACE TABLE cib_risk.risk_factor
 (
     risk_factor_id     UInt16                  COMMENT 'Risk factor id: risk class index * 100 + 1..100',
@@ -85,49 +100,25 @@ CREATE OR REPLACE TABLE cib_risk.risk_factor
     name               String                  COMMENT 'Readable name, for example GIRR curve 017 5Y',
     tenor              LowCardinality(String)  COMMENT 'Tenor bucket of the risk factor',
     daily_vol_pct      Float32                 COMMENT 'Typical 1-day move of the factor, in percent',
-    shocks             Array(Float32)          COMMENT '1-day move in percent under each scenario of the full history (254 values)',
-    vol_shocks         Array(Float32)          COMMENT 'Move of implied volatility, in vol points, under each scenario (254 values)'
+    shocks             Array(Float32)          COMMENT '1-day move in percent on each day of the full history (254 values)'
 )
 ENGINE = MergeTree ORDER BY risk_factor_id
-COMMENT 'Risk factor catalogue with the simulated market move of each factor under each scenario.';
+COMMENT 'Risk factor catalogue with the simulated market move of each factor on each day of the scenario history.';
 
 INSERT INTO cib_risk.risk_factor
 WITH
     ['GIRR', 'CSR', 'EQ', 'FX', 'COMM']                   AS classes,
     ['curve', 'spread', 'equity', 'pair', 'commodity']    AS kinds,
-    [0.5, 0.9, 1.3, 0.6, 1.7]                             AS vols,
     ['1M', '3M', '6M', '1Y', '2Y', '5Y', '10Y', '30Y']    AS tenors
 SELECT
-    toUInt16(c * 100 + k)                                                                   AS risk_factor_id,
-    classes[c + 1]                                                                          AS risk_factor_class,
-    concat(classes[c + 1], ' ', kinds[c + 1], ' ', leftPad(toString(k), 3, '0'), ' ', tenors[k % 8 + 1]) AS name,
-    tenors[k % 8 + 1]                                                                       AS tenor,
-    vols[c + 1]                                                                             AS daily_vol_pct,
-    arrayMap(a -> toFloat32(round(vols[c + 1]
-                        * (  0.60 * risk_norm(cityHash64('class', c, a))                    -- move common to the risk class
-                           + 0.45 * if(a BETWEEN 150 AND 154,                               -- move common to the whole market;
-                                       -1.5 - abs(risk_norm(cityHash64('market', a))),      --   the stress week is a sell-off
-                                       risk_norm(cityHash64('market', a)))
-                           + 0.66 * risk_norm(cityHash64('factor', c, k, a)))               -- move specific to the factor
-                       , 4)),
-             range(1, 255))                                                                 AS shocks,
-    arrayMap(a -> toFloat32(round(- 0.7 * if(a BETWEEN 150 AND 154,                         -- volatility rises when the market falls
-                                             -1.5 - abs(risk_norm(cityHash64('market', a))),
-                                             risk_norm(cityHash64('market', a)))
-                                  + 0.7 * risk_norm(cityHash64('vol', c, a))
-                       , 4)),
-             range(1, 255))                                                                 AS vol_shocks
+    toUInt16(c * 100 + k),
+    classes[c + 1],
+    concat(classes[c + 1], ' ', kinds[c + 1], ' ', leftPad(toString(k), 3, '0'), ' ', tenors[k % 8 + 1]),
+    tenors[k % 8 + 1],
+    risk_daily_vol(c),
+    arrayMap(i -> risk_shock(c, k, i), range(1, 255))
 FROM (SELECT number AS c FROM numbers(5)) AS cl
 CROSS JOIN (SELECT number + 1 AS k FROM numbers(100)) AS f;
-
-CREATE OR REPLACE DICTIONARY cib_risk.dict_risk_factor
-(
-    risk_factor_id UInt16, risk_factor_class String, name String, tenor String, daily_vol_pct Float32,
-    shocks Array(Float32), vol_shocks Array(Float32)
-)
-PRIMARY KEY risk_factor_id
-SOURCE(CLICKHOUSE(DATABASE 'cib_risk' TABLE 'risk_factor'))
-LAYOUT(FLAT()) LIFETIME(0);
 
 
 -- ---------------------------------------------------------------------
@@ -135,6 +126,38 @@ LAYOUT(FLAT()) LIFETIME(0);
 -- ---------------------------------------------------------------------
 --  4 business lines x 5 desks = 20 desks. Each desk has one book per legal entity: 100 books.
 --  A book belongs to one desk and one legal entity, a desk to one business line.
+--  A book has an index b from 0 to 99: line * 25 + desk * 5 + entity. The functions below give
+--  its attributes; the generators and the table cib_risk.book_ref both use them.
+CREATE OR REPLACE FUNCTION book_line AS (b) ->
+    ['Equities', 'Rates', 'FX & Commodities', 'Credit'][intDiv(b, 25) + 1];
+
+CREATE OR REPLACE FUNCTION book_desk AS (b) ->
+    ['Cash Equities', 'Equity Derivatives', 'Delta One', 'Convertibles', 'Structured Equity',
+     'G10 Swaps', 'Govies', 'Rates Options', 'Inflation', 'Short-Term Rates',
+     'G10 FX', 'FX Options', 'EM FX', 'Energy', 'Metals',
+     'IG Credit', 'High Yield', 'CDS Index', 'Securitised Products', 'EM Credit'][intDiv(b, 5) + 1];
+
+CREATE OR REPLACE FUNCTION book_entity AS (b) ->
+    ['Atlas CIB SA', 'Atlas CIB UK Ltd', 'Atlas Securities LLC', 'Atlas CIB Asia Ltd', 'Atlas Bank AG'][b % 5 + 1];
+
+CREATE OR REPLACE FUNCTION book_name AS (b) ->
+    concat(book_desk(b), ' ', ['Paris', 'London', 'New York', 'Hong Kong', 'Frankfurt'][b % 5 + 1]);
+
+--  Main FRTB risk class of the desk: 0 GIRR, 1 CSR, 2 EQ, 3 FX, 4 COMM.
+CREATE OR REPLACE FUNCTION book_class AS (b) ->
+    [2, 2, 2, 2, 2,  0, 0, 0, 0, 0,  3, 3, 3, 4, 4,  1, 1, 1, 1, 1][intDiv(b, 5) + 1];
+
+--  The three instrument types of the desk; the last one is an option.
+CREATE OR REPLACE FUNCTION book_instruments AS (b) ->
+    [['Equity', 'Equity Swap', 'Equity Option'], ['Equity Future', 'Variance Swap', 'Equity Option'], ['Equity Swap', 'Equity Future', 'Index Option'], ['Convertible Bond', 'Equity', 'Equity Option'], ['Structured Note', 'Equity Swap', 'Equity Option'],
+     ['IRS', 'OIS', 'Swaption'], ['Government Bond', 'Bond Future', 'Bond Option'], ['IRS', 'Cap/Floor', 'Swaption'], ['Inflation Swap', 'Inflation Bond', 'Inflation Option'], ['FRA', 'OIS', 'STIR Option'],
+     ['FX Spot', 'FX Forward', 'FX Option'], ['FX Forward', 'FX Swap', 'FX Option'], ['NDF', 'FX Forward', 'FX Option'], ['Commodity Future', 'Commodity Swap', 'Commodity Option'], ['Commodity Future', 'Commodity Swap', 'Commodity Option'],
+     ['Corporate Bond', 'CDS', 'Bond Option'], ['Corporate Bond', 'Loan', 'CDS Option'], ['Index CDS', 'CDS', 'Index CDS Option'], ['ABS', 'CLO', 'CDS Option'], ['Sovereign Bond', 'CDS', 'CDS Option']][intDiv(b, 5) + 1];
+
+--  +1 if the desk is structurally long its main risk class, -1 if short (one desk in five).
+CREATE OR REPLACE FUNCTION book_direction AS (b) ->
+    if(cityHash64('direction', toUInt64(intDiv(b, 25)), toUInt8(intDiv(b, 5) % 5)) % 5 = 0, -1, 1);
+
 CREATE OR REPLACE TABLE cib_risk.book_ref
 (
     book_idx       UInt16                  COMMENT 'Book index, 0 to 99: line * 25 + desk * 5 + entity',
@@ -143,50 +166,17 @@ CREATE OR REPLACE TABLE cib_risk.book_ref
     business_line  LowCardinality(String)  COMMENT 'Equities, Rates, FX & Commodities or Credit',
     legal_entity   LowCardinality(String)  COMMENT 'Booking legal entity, 5 in total',
     asset_class    LowCardinality(String)  COMMENT 'Equity, Rates, FX, Commodity or Credit',
-    class_idx      UInt8                   COMMENT 'Main FRTB risk class of the desk: 0 GIRR, 1 CSR, 2 EQ, 3 FX, 4 COMM',
-    instruments    Array(String)           COMMENT 'Instrument types traded by the desk; the last one is an option',
-    direction      Int8                    COMMENT '+1 if the desk is structurally long its main risk class, -1 if short'
+    instruments    Array(String)           COMMENT 'Instrument types traded by the desk; the last one is an option'
 )
 ENGINE = MergeTree ORDER BY book_idx
-COMMENT 'Booking hierarchy, one row per book. Used by the generators and by the validation of incoming messages.';
+COMMENT 'Booking hierarchy, one row per book. Used to validate incoming messages and to attach adjustments to the hierarchy.';
 
 INSERT INTO cib_risk.book_ref
-WITH
-    ['Equities', 'Rates', 'FX & Commodities', 'Credit'] AS lines,
-    [['Cash Equities', 'Equity Derivatives', 'Delta One', 'Convertibles', 'Structured Equity'],
-     ['G10 Swaps', 'Govies', 'Rates Options', 'Inflation', 'Short-Term Rates'],
-     ['G10 FX', 'FX Options', 'EM FX', 'Energy', 'Metals'],
-     ['IG Credit', 'High Yield', 'CDS Index', 'Securitised Products', 'EM Credit']] AS desks,
-    [[['Equity', 'Equity Swap', 'Equity Option'], ['Equity Future', 'Variance Swap', 'Equity Option'], ['Equity Swap', 'Equity Future', 'Index Option'], ['Convertible Bond', 'Equity', 'Equity Option'], ['Structured Note', 'Equity Swap', 'Equity Option']],
-     [['IRS', 'OIS', 'Swaption'], ['Government Bond', 'Bond Future', 'Bond Option'], ['IRS', 'Cap/Floor', 'Swaption'], ['Inflation Swap', 'Inflation Bond', 'Inflation Option'], ['FRA', 'OIS', 'STIR Option']],
-     [['FX Spot', 'FX Forward', 'FX Option'], ['FX Forward', 'FX Swap', 'FX Option'], ['NDF', 'FX Forward', 'FX Option'], ['Commodity Future', 'Commodity Swap', 'Commodity Option'], ['Commodity Future', 'Commodity Swap', 'Commodity Option']],
-     [['Corporate Bond', 'CDS', 'Bond Option'], ['Corporate Bond', 'Loan', 'CDS Option'], ['Index CDS', 'CDS', 'Index CDS Option'], ['ABS', 'CLO', 'CDS Option'], ['Sovereign Bond', 'CDS', 'CDS Option']]] AS instr,
-    [[2, 2, 2, 2, 2], [0, 0, 0, 0, 0], [3, 3, 3, 4, 4], [1, 1, 1, 1, 1]]                 AS class_of,
-    ['Atlas CIB SA', 'Atlas CIB UK Ltd', 'Atlas Securities LLC', 'Atlas CIB Asia Ltd', 'Atlas Bank AG'] AS entities,
-    ['Paris', 'London', 'New York', 'Hong Kong', 'Frankfurt']                            AS cities,
-    intDiv(number, 25)      AS l,
-    intDiv(number, 5) % 5   AS k,
-    number % 5              AS e
 SELECT
-    toUInt16(number)                                  AS book_idx,
-    concat(desks[l + 1][k + 1], ' ', cities[e + 1])   AS book,
-    desks[l + 1][k + 1]                               AS desk,
-    lines[l + 1]                                      AS business_line,
-    entities[e + 1]                                   AS legal_entity,
-    ['Rates', 'Credit', 'Equity', 'FX', 'Commodity'][class_of[l + 1][k + 1] + 1] AS asset_class,
-    toUInt8(class_of[l + 1][k + 1])                   AS class_idx,
-    instr[l + 1][k + 1]                               AS instruments,
-    toInt8(if(cityHash64('direction', l, k) % 5 = 0, -1, 1)) AS direction
+    toUInt16(number), book_name(number), book_desk(number), book_line(number), book_entity(number),
+    ['Rates', 'Credit', 'Equity', 'FX', 'Commodity'][book_class(number) + 1],
+    book_instruments(number)
 FROM numbers(100);
-
-CREATE OR REPLACE DICTIONARY cib_risk.dict_book
-(
-    book_idx UInt16, book String, desk String, business_line String, legal_entity String,
-    asset_class String, class_idx UInt8, instruments Array(String), direction Int8
-)
-PRIMARY KEY book_idx
-SOURCE(CLICKHOUSE(DATABASE 'cib_risk' TABLE 'book_ref'))
-LAYOUT(FLAT()) LIFETIME(0);
 
 
 -- ---------------------------------------------------------------------
@@ -201,8 +191,8 @@ LAYOUT(FLAT()) LIFETIME(0);
 --      curvature: PnL of a 1% move that delta does not explain, net of the time decay of a
 --      typical day. Options only for the last two.
 --    - PnL vector: delta x shock + curvature x (shock^2 - typical^2) + vega x vol shock + a part specific to
---      the trade, under each of the 250 scenarios. To run 1,000 scenarios, generate 1,004
---      shocks in section 3 and replace 250 by 1000 below.
+--      the trade, under each of the 250 scenarios. To run 1,000 scenarios, use 1,004
+--      days of history (the 254 of sections 1 and 2) and replace 250 by 1000 below.
 --  The generators are plain SQL functions of the trade id (t) and the as-of date (d).
 
 --  The book of a trade: business line, then desk, then legal entity, each with its own weights.
@@ -213,7 +203,7 @@ CREATE OR REPLACE FUNCTION gen_book AS (t) ->
 
 --  Its risk class: four trades in five carry the main risk class of their desk, the fifth another one.
 CREATE OR REPLACE FUNCTION gen_class AS (t) ->
-    if(cityHash64(t, 'cross') % 5 = 0, toUInt8(cityHash64(t, 'class') % 5), dictGet('cib_risk.dict_book', 'class_idx', gen_book(t)));
+    if(cityHash64(t, 'cross') % 5 = 0, toUInt8(cityHash64(t, 'class') % 5), book_class(gen_book(t)));
 
 --  Its risk factor, inside the risk class (some factors are traded more than others).
 CREATE OR REPLACE FUNCTION gen_factor AS (t) ->
@@ -229,8 +219,8 @@ CREATE OR REPLACE FUNCTION gen_notional AS (t) ->
 --  Delta. A desk leans one way on its main risk class: 56% of its trades go in its direction.
 --  The trade drifts a little every day, and its book is built up or cut back.
 CREATE OR REPLACE FUNCTION gen_delta AS (t, d) ->
-    round(  if(cityHash64(t, 'side') % 100 < 50 + 6 * dictGet('cib_risk.dict_book', 'direction', gen_book(t))
-                                                    * (gen_class(t) = dictGet('cib_risk.dict_book', 'class_idx', gen_book(t))), 1, -1)
+    round(  if(cityHash64(t, 'side') % 100 < 50 + 6 * book_direction(gen_book(t))
+                                                    * (gen_class(t) = book_class(gen_book(t))), 1, -1)
           * gen_notional(t) * 0.01 * (0.0012 + 0.011 * risk_unif(cityHash64(t, 'delta')))
           * (1 + 0.03 * risk_norm(cityHash64(t, d, 'drift')))
           * (1 + 0.10 * risk_norm(cityHash64(gen_book(t), d, 'book drift'))), 2);
@@ -243,27 +233,25 @@ CREATE OR REPLACE FUNCTION gen_curvature AS (t, d) ->
 
 --  The PnL vector: the sensitivities applied to the shocks of the risk factor, scenario by scenario.
 CREATE OR REPLACE FUNCTION gen_pnl_vector AS (t, d) ->
-    arrayMap((m, v, a) -> toFloat32(round(  gen_delta(t, d) * m
-                                          + gen_curvature(t, d) * (m * m - pow(dictGet('cib_risk.dict_risk_factor', 'daily_vol_pct', gen_factor(t)), 2))
-                                          + gen_vega(t) * v
-                                          + 0.4 * abs(gen_delta(t, d)) * dictGet('cib_risk.dict_risk_factor', 'daily_vol_pct', gen_factor(t)) * risk_norm(cityHash64(t, a)))),
-             arraySlice(dictGet('cib_risk.dict_risk_factor', 'shocks', gen_factor(t)), 1 + risk_off(d), 250),
-             arraySlice(dictGet('cib_risk.dict_risk_factor', 'vol_shocks', gen_factor(t)), 1 + risk_off(d), 250),
+    arrayMap(i -> toFloat32(round(  gen_delta(t, d) * risk_shock(gen_class(t), gen_factor(t) - gen_class(t) * 100, i)
+                                  + gen_curvature(t, d) * (pow(risk_shock(gen_class(t), gen_factor(t) - gen_class(t) * 100, i), 2) - pow(risk_daily_vol(gen_class(t)), 2))
+                                  + gen_vega(t) * risk_vol_shock(gen_class(t), i)
+                                  + 0.4 * abs(gen_delta(t, d)) * risk_daily_vol(gen_class(t)) * risk_norm(cityHash64(t, i)))),
              range(1 + risk_off(d), 251 + risk_off(d)));
 
 --  One position: a named tuple with the columns of cib_risk.market_risk_positions, in order.
---      INSERT INTO ... SELECT untuple(gen_position(number + 1, toDate('2026-11-30'))) FROM numbers_mt(100000)
+--      INSERT INTO ... SELECT untuple(p) FROM (SELECT gen_position(number + 1, toDate('2026-11-30')) AS p FROM numbers_mt(100000))
 CREATE OR REPLACE FUNCTION gen_position AS (t, d) ->
     CAST(tuple(
         d,
-        dictGet('cib_risk.dict_book', 'legal_entity', gen_book(t)),
-        dictGet('cib_risk.dict_book', 'business_line', gen_book(t)),
-        dictGet('cib_risk.dict_book', 'desk', gen_book(t)),
-        dictGet('cib_risk.dict_book', 'book', gen_book(t)),
+        book_entity(gen_book(t)),
+        book_line(gen_book(t)),
+        book_desk(gen_book(t)),
+        book_name(gen_book(t)),
         concat('CP', leftPad(toString(1 + toUInt32(5000 * pow(risk_unif(cityHash64(t, 'cpty')), 2))), 5, '0')),
         toUInt32(t),
-        dictGet('cib_risk.dict_book', 'asset_class', gen_book(t)),
-        dictGet('cib_risk.dict_book', 'instruments', gen_book(t))[gen_instrument(t)],
+        ['Rates', 'Credit', 'Equity', 'FX', 'Commodity'][book_class(gen_book(t)) + 1],
+        book_instruments(gen_book(t))[gen_instrument(t)],
         ['USD', 'EUR', 'GBP', 'JPY', 'CHF', 'CAD', 'AUD', 'HKD', 'SGD', 'CNH'][1 + toUInt8(10 * pow(risk_unif(cityHash64(t, 'ccy')), 2.4))],
         ['GIRR', 'CSR', 'EQ', 'FX', 'COMM'][gen_class(t) + 1],
         gen_factor(t),

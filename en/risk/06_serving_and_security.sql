@@ -30,32 +30,34 @@ FROM
 ) AS d
 CROSS JOIN (SELECT arrayJoin([(toDate('2026-11-30'), 1.), (toDate('2026-12-03'), 0.9)]) AS r, r.1 AS valid_from, r.2 AS cut) AS versions;
 
---  The dictionary serves the limit currently in force: the latest version of each desk.
-CREATE OR REPLACE DICTIONARY cib_risk.dict_var_limit
-(
-    desk String, limit_usd Float64
-)
-PRIMARY KEY desk
-SOURCE(CLICKHOUSE(QUERY 'SELECT desk, argMax(limit_usd, valid_from) AS limit_usd FROM cib_risk.var_limit GROUP BY desk'))
-LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(MIN 60 MAX 120);
-
 
 -- STEP 2 · A view as the contract: the desk report
 --  One row per as-of date and desk, with the measures and the limit. Clients filter on the date.
 CREATE OR REPLACE VIEW cib_risk.desk_report AS
 SELECT
-    as_of_date,
-    business_line,
-    desk,
-    sum(trades)                                                         AS trades,
-    round(sum(notional_usd))                                            AS notional_usd,
-    round(sum(delta_usd))                                               AS delta_usd,
-    round(risk_var(sumForEach(pnl_vector), 0.99))                       AS var_99_usd,
-    round(risk_es(sumForEach(pnl_vector), 0.975))                       AS es_975_usd,
-    dictGet('cib_risk.dict_var_limit', 'limit_usd', tuple(desk))        AS limit_usd,
-    round(100 * var_99_usd / limit_usd, 1)                              AS limit_used_pct
-FROM cib_risk.book_risk
-GROUP BY as_of_date, business_line, desk;
+    v.as_of_date                                    AS as_of_date,
+    v.business_line                                 AS business_line,
+    v.desk                                          AS desk,
+    v.trades                                        AS trades,
+    v.notional_usd                                  AS notional_usd,
+    v.delta_usd                                     AS delta_usd,
+    v.var_99_usd                                    AS var_99_usd,
+    v.es_975_usd                                    AS es_975_usd,
+    l.limit_usd                                     AS limit_usd,
+    round(100 * v.var_99_usd / l.limit_usd, 1)      AS limit_used_pct
+FROM
+(
+    SELECT as_of_date, business_line, desk,
+           sum(trades)                                    AS trades,
+           round(sum(notional_usd))                       AS notional_usd,
+           round(sum(delta_usd))                          AS delta_usd,
+           round(risk_var(sumForEach(pnl_vector), 0.99))  AS var_99_usd,
+           round(risk_es(sumForEach(pnl_vector), 0.975))  AS es_975_usd
+    FROM cib_risk.book_risk
+    GROUP BY as_of_date, business_line, desk
+) AS v
+--  the limit currently in force: the latest version of each desk
+INNER JOIN (SELECT desk, argMax(limit_usd, valid_from) AS limit_usd FROM cib_risk.var_limit GROUP BY desk) AS l ON l.desk = v.desk;
 
 --  The desks closest to their limit, right now. The intraday feed is still running:
 --  run it twice and the figures move.
@@ -105,7 +107,6 @@ ORDER BY v.desk, v.as_of_date;
 --  (Creating roles needs an administrator. On a service where you cannot, read this step.)
 CREATE ROLE IF NOT EXISTS risk_uk;
 GRANT SELECT ON cib_risk.* TO risk_uk;
-GRANT dictGet ON cib_risk.* TO risk_uk;
 
 CREATE ROW POLICY IF NOT EXISTS uk_positions ON cib_risk.market_risk_positions
     USING legal_entity = 'Atlas CIB UK Ltd' TO risk_uk;
@@ -135,19 +136,20 @@ ORDER BY position;
 
 -- STEP 6 · Your turn
 --  a) Which business line has the most desks above 90% of their limit on 2026-12-04?
---  b) Raise the current limit of the most used desk by 20%, reload the dictionary, and run the
---     report again: is the desk still above its limit?
+--  b) Raise the limit of the most used desk by 20% from 2026-12-04 (a new version of its limit),
+--     and run the report again: is the desk still above its limit?
 --
 --  Solutions:
 --  a) SELECT business_line, countIf(limit_used_pct >= 90) AS desks_above_90
 --     FROM cib_risk.desk_report WHERE as_of_date = '2026-12-04' GROUP BY business_line ORDER BY desks_above_90 DESC;
---  b) ALTER TABLE cib_risk.var_limit UPDATE limit_usd = limit_usd * 1.2 WHERE desk = '<the desk>' AND valid_from = '2026-12-03';
---     SYSTEM RELOAD DICTIONARY cib_risk.dict_var_limit;
+--  b) INSERT INTO cib_risk.var_limit
+--     SELECT desk, limit_usd * 1.2, toDate('2026-12-04') FROM cib_risk.var_limit
+--     WHERE desk = '<the desk>' AND valid_from = '2026-12-03';
 
 
 -- CHECKPOINT 6/6
 SELECT
-    (SELECT count() FROM cib_risk.var_limit) = 40 ? 'OK' : 'KO'                                                     AS limits_40,
+    (SELECT count() FROM cib_risk.var_limit) >= 40 ? 'OK' : 'KO'                                                    AS limits_40,
     (SELECT count() FROM cib_risk.desk_report WHERE as_of_date = '2026-12-04') = 20 ? 'OK' : 'KO'                   AS desk_report_20,
     (SELECT countIf(limit_used_pct >= 90) > 0 FROM cib_risk.desk_report WHERE as_of_date = '2026-12-04') ? 'OK' : 'KO' AS some_desks_near_limit;
 

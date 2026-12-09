@@ -159,7 +159,7 @@ CREATE OR REPLACE TABLE cib_risk.book_risk_staging AS cib_risk.book_risk_agg;
 
 --  Le nouveau run : les mêmes trades plus 20 000 bookings tardifs.
 INSERT INTO cib_risk.positions_staging
-SELECT untuple(gen_position(number + 1, toDate('2026-11-30'))) FROM numbers_mt(2020000);
+SELECT untuple(p) FROM (SELECT gen_position(number + 1, toDate('2026-11-30')) AS p FROM numbers_mt(2020000));
 
 INSERT INTO cib_risk.book_risk_staging
 SELECT as_of_date, legal_entity, business_line, desk, book, risk_factor_class,
@@ -245,7 +245,7 @@ COMMENT 'Sign-off adjustments: add-on PnL vectors, one row per adjustment. Never
 --  Une réserve de modèle sur un book : 3 millions USD de perte en plus dans chacun des cinq scénarios de stress.
 INSERT INTO cib_risk.adjustment (as_of_date, book, risk_factor_class, reason, author, pnl_vector)
 SELECT '2026-12-03', 'G10 FX London', 'FX', 'Model reserve: stress week under-estimated on FX forwards', 'risk.control',
-       arrayMap(s -> toFloat32(if(dictGet('cib_risk.dict_scenario', 'stress', toUInt16(s + risk_off('2026-12-03'))) = 1, -3000000, 0)), range(1, 251));
+       arrayMap(s -> toFloat32(if(risk_is_stress(s + risk_off('2026-12-03')) = 1, -3000000, 0)), range(1, 251));
 
 --  La vue validée : la sortie du moteur plus les ajustements, avec la hiérarchie du book.
 CREATE OR REPLACE VIEW cib_risk.book_risk_signed AS

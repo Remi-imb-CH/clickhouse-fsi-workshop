@@ -84,7 +84,7 @@ SELECT
     length(pnl_vector)                                  AS scenarios,
     round(arrayMin(pnl_vector))                         AS worst_pnl,
     indexOf(pnl_vector, arrayMin(pnl_vector))           AS worst_scenario,
-    dictGet('cib_risk.dict_scenario', 'scenario_date', toUInt16(worst_scenario + risk_off(as_of_date))) AS worst_date,
+    risk_scenario_date(worst_scenario + risk_off(as_of_date)) AS worst_date,
     round(risk_var(pnl_vector, 0.99))                   AS var_99_usd
 FROM cib_risk.market_risk_positions
 WHERE as_of_date = '2026-12-02' AND book = 'G10 Swaps London'
