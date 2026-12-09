@@ -9,11 +9,9 @@
 --    - un VECTEUR DE PNL : le gain ou la perte de la position dans chacun de 250 scénarios
 --      historiques à 1 jour. La Value-at-Risk et l'Expected Shortfall se lisent sur ces vecteurs
 --      une fois sommés au niveau que l'utilisateur regarde.
---  C'est le "cube VaR-ES" d'un moteur OLAP en mémoire, construit ici avec des tables et du SQL.
 --
 --  Rien n'est téléchargé : chaque ligne est générée en SQL à partir de hash de l'identifiant du
 --  trade, donc la génération est déterministe et chaque participant obtient les mêmes chiffres.
---  Le fichier n'a aucun paramètre de requête : si la console en demande un, ce n'est pas le bon fichier.
 
 CREATE DATABASE IF NOT EXISTS cib_risk;
 

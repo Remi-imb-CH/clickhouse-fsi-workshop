@@ -9,11 +9,9 @@
 --    - a PnL VECTOR: the profit or loss of the position under each of 250 historical 1-day
 --      scenarios. Value-at-Risk and Expected Shortfall are read from these vectors after they
 --      have been summed up to the level the user looks at.
---  This is the "VaR-ES cube" of an in-memory OLAP engine, built here with tables and SQL.
 --
 --  Nothing is downloaded: every row is generated in SQL from hashes of the trade id, so the
 --  generation is deterministic and every attendee gets the same figures.
---  The file has no query parameters: if the console asks for one, the wrong file is open.
 
 CREATE DATABASE IF NOT EXISTS cib_risk;
 

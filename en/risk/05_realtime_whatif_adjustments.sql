@@ -7,7 +7,7 @@
 --    - new trades: messages into bronze; silver and gold follow inside the INSERT
 --    - amendments and cancellations: new versions of a row (ReplacingMergeTree), read with FINAL
 --    - a late re-run of a whole date: an atomic swap of a partition
---    - a what-if: computed at query time, on top of gold. ClickHouse has no branches
+--    - a what-if: computed at query time, on top of gold
 --    - an adjustment: one more row, with its author and its reason
 
 

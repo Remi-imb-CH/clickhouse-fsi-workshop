@@ -7,7 +7,7 @@
 --    - nouveaux trades : des messages dans bronze ; silver et gold suivent dans l'INSERT
 --    - amendements et annulations : de nouvelles versions d'une ligne (ReplacingMergeTree), lues avec FINAL
 --    - le re-run tardif d'une date entière : un échange atomique de partition
---    - un what-if : calculé au moment de la requête, au-dessus de gold. ClickHouse n'a pas de branches
+--    - un what-if : calculé au moment de la requête, au-dessus de gold
 --    - un ajustement : une ligne de plus, avec son auteur et son motif
 
 
