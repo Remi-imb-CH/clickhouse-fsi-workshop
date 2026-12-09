@@ -1,33 +1,42 @@
 -- =====================================================================
---  MARKET RISK ON CLICKHOUSE · 4/6 · Scale: 10 million positions, 2.5 billion scenario PnLs
+--  MARKET RISK ON CLICKHOUSE · 4/6 · Scale: 5 million positions, 1.25 billion scenario PnLs
 -- =====================================================================
 --  Run query by query. About 15 minutes. Step 4 is optional.
 --
---  So far: 100,000 positions per date on three dates. Here the full scope is loaded: 2 million
---  positions per date on five business dates, 10 million rows. Then the same questions are asked
+--  So far: 100,000 positions per date on three dates. Here the full scope is loaded: 1 million
+--  positions per date on five business dates, 5 million rows. Then the same questions are asked
 --  from silver (all the positions) and from gold (the summed vectors). Each comparison is tagged
 --  with log_comment; the last step reads the query log and prints durations and rows read.
 
 
--- STEP 1 · The full scope: 5 dates x 2 million positions
+-- STEP 1 · The full scope: 5 dates x 1 million positions
 --  At this size the engine hands the data over in columns (the bulk path), straight into silver.
---  Gold follows through the same materialized view. One INSERT, a few minutes: 9.7 million rows
---  and 2.4 billion scenario PnLs are computed, sorted, compressed and written (the first 100,000
---  trades of the first three dates are already there).
---  While it runs, open a second tab and run:
---      SELECT as_of_date, count() FROM cib_risk.market_risk_positions GROUP BY as_of_date ORDER BY as_of_date;
---  To go to 100 million rows and more: add as-of dates (one more SELECT per date), or raise the
---  number of trades per date. The cost is linear: about 500 bytes per position.
+--  Gold follows through the same materialized view. One INSERT per as-of date: run them one
+--  after the other, each takes well under a minute. In total 4.7 million rows and 1.2 billion
+--  scenario PnLs are computed, sorted, compressed and written (the first 100,000 trades of the
+--  first three dates are already there).
+--  max_block_size keeps the memory of the generator small: it builds 8,192 vectors at a time.
+--  To go to 100 million rows and more: add as-of dates, or raise the number of trades per date.
+--  The cost is linear: about 500 bytes per position.
 INSERT INTO cib_risk.market_risk_positions
-SELECT untuple(p) FROM (SELECT gen_position(number + 100001, toDate('2026-11-30')) AS p FROM numbers_mt(1900000))
-UNION ALL
-SELECT untuple(p) FROM (SELECT gen_position(number + 100001, toDate('2026-12-01')) AS p FROM numbers_mt(1900000))
-UNION ALL
-SELECT untuple(p) FROM (SELECT gen_position(number + 100001, toDate('2026-12-02')) AS p FROM numbers_mt(1900000))
-UNION ALL
-SELECT untuple(p) FROM (SELECT gen_position(number + 1, toDate('2026-12-03')) AS p FROM numbers_mt(2000000))
-UNION ALL
-SELECT untuple(p) FROM (SELECT gen_position(number + 1, toDate('2026-12-04')) AS p FROM numbers_mt(2000000));
+SELECT untuple(p) FROM (SELECT gen_position(number + 100001, toDate('2026-11-30')) AS p FROM numbers_mt(900000))
+SETTINGS max_block_size = 8192;
+
+INSERT INTO cib_risk.market_risk_positions
+SELECT untuple(p) FROM (SELECT gen_position(number + 100001, toDate('2026-12-01')) AS p FROM numbers_mt(900000))
+SETTINGS max_block_size = 8192;
+
+INSERT INTO cib_risk.market_risk_positions
+SELECT untuple(p) FROM (SELECT gen_position(number + 100001, toDate('2026-12-02')) AS p FROM numbers_mt(900000))
+SETTINGS max_block_size = 8192;
+
+INSERT INTO cib_risk.market_risk_positions
+SELECT untuple(p) FROM (SELECT gen_position(number + 1, toDate('2026-12-03')) AS p FROM numbers_mt(1000000))
+SETTINGS max_block_size = 8192;
+
+INSERT INTO cib_risk.market_risk_positions
+SELECT untuple(p) FROM (SELECT gen_position(number + 1, toDate('2026-12-04')) AS p FROM numbers_mt(1000000))
+SETTINGS max_block_size = 8192;
 
 SELECT *
 FROM
@@ -39,7 +48,7 @@ FROM
     FROM cib_risk.book_risk GROUP BY as_of_date
 )
 ORDER BY layer DESC, as_of_date;
--- What to look for: per date, 2,000,000 vectors in silver and 500 in gold (100 books x 5 risk
+-- What to look for: per date, 1,000,000 vectors in silver and 500 in gold (100 books x 5 risk
 -- classes). Gold may hold a few more physical rows until its parts merge: queries go through
 -- sumForEachMerge, which gives the same result before and after the merge.
 
@@ -56,7 +65,7 @@ ORDER BY as_of_date;
 
 
 -- STEP 2 · Same question, from silver and from gold
---  a) The bank VaR and ES from silver: 2 million vectors are summed ...
+--  a) The bank VaR and ES from silver: 1 million vectors are summed ...
 SELECT
     round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 2)  AS var_99_m_usd,
     round(risk_es(sumForEach(pnl_vector), 0.975) / 1e6, 2)  AS es_975_m_usd
@@ -71,7 +80,7 @@ SELECT
 FROM cib_risk.book_risk
 WHERE as_of_date = '2026-12-04'
 SETTINGS log_comment = 'risk|1 bank VaR, one date|after';
--- What to look for: the same two numbers. 2,000,000 rows read against about 500.
+-- What to look for: the same two numbers. 1,000,000 rows read against about 500.
 
 --  b) The whole hierarchy with sub-totals, from silver ...
 SELECT legal_entity, business_line, desk, round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 2) AS var_99_m_usd
@@ -91,7 +100,7 @@ ORDER BY legal_entity, business_line, desk
 LIMIT 12
 SETTINGS log_comment = 'risk|2 hierarchy with sub-totals|after';
 
---  c) Five as-of dates per risk class, from silver: all 10 million vectors ...
+--  c) Five as-of dates per risk class, from silver: all 5 million vectors ...
 SELECT risk_factor_class, as_of_date, round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 2) AS var_99_m_usd
 FROM cib_risk.market_risk_positions
 GROUP BY risk_factor_class, as_of_date
@@ -110,7 +119,7 @@ SETTINGS log_comment = 'risk|3 five dates by risk class|after';
 
 -- STEP 3 · What gold cannot answer
 --  Gold knows the hierarchy and the risk class. A question on another attribute goes back to
---  silver, which stays available: 500 million values are scanned for one date.
+--  silver, which stays available: 250 million values are scanned for one date.
 --  VaR by instrument type, on one replica ...
 SELECT instrument, count() AS positions, round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 2) AS var_99_m_usd
 FROM cib_risk.market_risk_positions
@@ -185,7 +194,7 @@ ORDER BY lever;
 
 -- CHECKPOINT 4/6
 SELECT
-    (SELECT count() FROM cib_risk.market_risk_positions) = 10000000 ? 'OK' : 'KO'                                AS ten_million_loaded,
+    (SELECT count() FROM cib_risk.market_risk_positions) = 5000000 ? 'OK' : 'KO'                                 AS five_million_loaded,
     (SELECT sum(trades) FROM cib_risk.book_risk) = (SELECT count() FROM cib_risk.market_risk_positions) ? 'OK' : 'KO' AS same_trade_count,
     abs((SELECT risk_var(sumForEach(pnl_vector), 0.99) FROM cib_risk.book_risk WHERE as_of_date = '2026-12-02')
       - (SELECT risk_var(sumForEach(pnl_vector), 0.99) FROM cib_risk.market_risk_positions WHERE as_of_date = '2026-12-02')) < 1 ? 'OK' : 'KO' AS same_var;

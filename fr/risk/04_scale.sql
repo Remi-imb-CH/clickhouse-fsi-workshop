@@ -1,33 +1,42 @@
 -- =====================================================================
---  RISQUE DE MARCHÉ SUR CLICKHOUSE · 4/6 · Volume : 10 millions de positions, 2,5 milliards de PnL de scénario
+--  RISQUE DE MARCHÉ SUR CLICKHOUSE · 4/6 · Volume : 5 millions de positions, 1,25 milliard de PnL de scénario
 -- =====================================================================
 --  Exécuter requête par requête. Environ 15 minutes. L'étape 4 est optionnelle.
 --
---  Jusqu'ici : 100 000 positions par date sur trois dates. Ici on charge le périmètre complet : 2 millions
---  de positions par date sur cinq dates ouvrées, 10 millions de lignes. Puis les mêmes questions sont posées
+--  Jusqu'ici : 100 000 positions par date sur trois dates. Ici on charge le périmètre complet : 1 million
+--  de positions par date sur cinq dates ouvrées, 5 millions de lignes. Puis les mêmes questions sont posées
 --  depuis silver (toutes les positions) et depuis gold (les vecteurs sommés). Chaque comparaison est marquée
 --  avec log_comment ; la dernière étape lit le query log et affiche les durées et les lignes lues.
 
 
--- ÉTAPE 1 · Le périmètre complet : 5 dates x 2 millions de positions
+-- ÉTAPE 1 · Le périmètre complet : 5 dates x 1 million de positions
 --  À cette taille le moteur livre les données en colonnes (le chemin bulk), directement dans silver.
---  Gold suit par la même vue matérialisée. Un INSERT, quelques minutes : 9,7 millions de lignes
---  et 2,4 milliards de PnL de scénario sont calculés, triés, compressés et écrits (les 100 000 premiers
---  trades des trois premières dates sont déjà là).
---  Pendant qu'il tourne, ouvrir un second onglet et exécuter :
---      SELECT as_of_date, count() FROM cib_risk.market_risk_positions GROUP BY as_of_date ORDER BY as_of_date;
---  Pour aller à 100 millions de lignes et plus : ajouter des dates (un SELECT de plus par date), ou augmenter
---  le nombre de trades par date. Le coût est linéaire : environ 500 octets par position.
+--  Gold suit par la même vue matérialisée. Un INSERT par date d'arrêté : les lancer l'un
+--  après l'autre, chacun prend bien moins d'une minute. Au total 4,7 millions de lignes et 1,2 milliard
+--  de PnL de scénario sont calculés, triés, compressés et écrits (les 100 000 premiers trades des
+--  trois premières dates sont déjà là).
+--  max_block_size limite la mémoire du générateur : il construit 8 192 vecteurs à la fois.
+--  Pour aller à 100 millions de lignes et plus : ajouter des dates, ou augmenter le nombre de trades par date.
+--  Le coût est linéaire : environ 500 octets par position.
 INSERT INTO cib_risk.market_risk_positions
-SELECT untuple(p) FROM (SELECT gen_position(number + 100001, toDate('2026-11-30')) AS p FROM numbers_mt(1900000))
-UNION ALL
-SELECT untuple(p) FROM (SELECT gen_position(number + 100001, toDate('2026-12-01')) AS p FROM numbers_mt(1900000))
-UNION ALL
-SELECT untuple(p) FROM (SELECT gen_position(number + 100001, toDate('2026-12-02')) AS p FROM numbers_mt(1900000))
-UNION ALL
-SELECT untuple(p) FROM (SELECT gen_position(number + 1, toDate('2026-12-03')) AS p FROM numbers_mt(2000000))
-UNION ALL
-SELECT untuple(p) FROM (SELECT gen_position(number + 1, toDate('2026-12-04')) AS p FROM numbers_mt(2000000));
+SELECT untuple(p) FROM (SELECT gen_position(number + 100001, toDate('2026-11-30')) AS p FROM numbers_mt(900000))
+SETTINGS max_block_size = 8192;
+
+INSERT INTO cib_risk.market_risk_positions
+SELECT untuple(p) FROM (SELECT gen_position(number + 100001, toDate('2026-12-01')) AS p FROM numbers_mt(900000))
+SETTINGS max_block_size = 8192;
+
+INSERT INTO cib_risk.market_risk_positions
+SELECT untuple(p) FROM (SELECT gen_position(number + 100001, toDate('2026-12-02')) AS p FROM numbers_mt(900000))
+SETTINGS max_block_size = 8192;
+
+INSERT INTO cib_risk.market_risk_positions
+SELECT untuple(p) FROM (SELECT gen_position(number + 1, toDate('2026-12-03')) AS p FROM numbers_mt(1000000))
+SETTINGS max_block_size = 8192;
+
+INSERT INTO cib_risk.market_risk_positions
+SELECT untuple(p) FROM (SELECT gen_position(number + 1, toDate('2026-12-04')) AS p FROM numbers_mt(1000000))
+SETTINGS max_block_size = 8192;
 
 SELECT *
 FROM
@@ -39,7 +48,7 @@ FROM
     FROM cib_risk.book_risk GROUP BY as_of_date
 )
 ORDER BY layer DESC, as_of_date;
--- À observer : par date, 2 000 000 vecteurs dans silver et 500 dans gold (100 books x 5 classes
+-- À observer : par date, 1 000 000 vecteurs dans silver et 500 dans gold (100 books x 5 classes
 -- de risque). Gold peut contenir quelques lignes physiques de plus avant la fusion de ses parts : les requêtes
 -- passent par sumForEachMerge, qui donne le même résultat avant et après la fusion.
 
@@ -56,7 +65,7 @@ ORDER BY as_of_date;
 
 
 -- ÉTAPE 2 · La même question, depuis silver et depuis gold
---  a) La VaR et l'ES de la banque depuis silver : 2 millions de vecteurs sont sommés ...
+--  a) La VaR et l'ES de la banque depuis silver : 1 million de vecteurs sont sommés ...
 SELECT
     round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 2)  AS var_99_m_usd,
     round(risk_es(sumForEach(pnl_vector), 0.975) / 1e6, 2)  AS es_975_m_usd
@@ -71,7 +80,7 @@ SELECT
 FROM cib_risk.book_risk
 WHERE as_of_date = '2026-12-04'
 SETTINGS log_comment = 'risk|1 bank VaR, one date|after';
--- À observer : les deux mêmes nombres. 2 000 000 lignes lues contre environ 500.
+-- À observer : les deux mêmes nombres. 1 000 000 lignes lues contre environ 500.
 
 --  b) Toute la hiérarchie avec sous-totaux, depuis silver ...
 SELECT legal_entity, business_line, desk, round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 2) AS var_99_m_usd
@@ -91,7 +100,7 @@ ORDER BY legal_entity, business_line, desk
 LIMIT 12
 SETTINGS log_comment = 'risk|2 hierarchy with sub-totals|after';
 
---  c) Cinq dates d'arrêté par classe de risque, depuis silver : les 10 millions de vecteurs ...
+--  c) Cinq dates d'arrêté par classe de risque, depuis silver : les 5 millions de vecteurs ...
 SELECT risk_factor_class, as_of_date, round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 2) AS var_99_m_usd
 FROM cib_risk.market_risk_positions
 GROUP BY risk_factor_class, as_of_date
@@ -110,7 +119,7 @@ SETTINGS log_comment = 'risk|3 five dates by risk class|after';
 
 -- ÉTAPE 3 · Ce à quoi gold ne peut pas répondre
 --  Gold connaît la hiérarchie et la classe de risque. Une question sur un autre attribut retourne à
---  silver, qui reste disponible : 500 millions de valeurs sont parcourues pour une date.
+--  silver, qui reste disponible : 250 millions de valeurs sont parcourues pour une date.
 --  VaR par type d'instrument, sur un réplica ...
 SELECT instrument, count() AS positions, round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 2) AS var_99_m_usd
 FROM cib_risk.market_risk_positions
@@ -185,7 +194,7 @@ ORDER BY lever;
 
 -- POINT DE CONTRÔLE 4/6
 SELECT
-    (SELECT count() FROM cib_risk.market_risk_positions) = 10000000 ? 'OK' : 'KO'                                AS ten_million_loaded,
+    (SELECT count() FROM cib_risk.market_risk_positions) = 5000000 ? 'OK' : 'KO'                                 AS five_million_loaded,
     (SELECT sum(trades) FROM cib_risk.book_risk) = (SELECT count() FROM cib_risk.market_risk_positions) ? 'OK' : 'KO' AS same_trade_count,
     abs((SELECT risk_var(sumForEach(pnl_vector), 0.99) FROM cib_risk.book_risk WHERE as_of_date = '2026-12-02')
       - (SELECT risk_var(sumForEach(pnl_vector), 0.99) FROM cib_risk.market_risk_positions WHERE as_of_date = '2026-12-02')) < 1 ? 'OK' : 'KO' AS same_var;

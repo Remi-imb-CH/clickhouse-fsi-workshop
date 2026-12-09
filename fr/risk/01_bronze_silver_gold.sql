@@ -165,7 +165,8 @@ GROUP BY as_of_date, legal_entity, business_line, desk, book, risk_factor_class;
 -- ÉTAPE 4 · Envoyer un premier run : 100 000 messages pour le 2026-11-30
 --  On n'écrit que dans bronze. Silver et gold sont remplis par les deux vues, dans cet INSERT.
 INSERT INTO cib_risk.position_messages
-SELECT now64(3), gen_message(number + 1, toDate('2026-11-30')) FROM numbers_mt(100000);
+SELECT now64(3), gen_message(number + 1, toDate('2026-11-30')) FROM numbers_mt(100000)
+SETTINGS max_block_size = 8192;
 
 SELECT *
 FROM
@@ -205,10 +206,12 @@ ORDER BY var_99_m_usd DESC;
 
 -- ÉTAPE 6 · Envoyer les deux jours suivants, et regarder les couches se remplir
 INSERT INTO cib_risk.position_messages
-SELECT now64(3), gen_message(number + 1, toDate('2026-12-01')) FROM numbers_mt(100000);
+SELECT now64(3), gen_message(number + 1, toDate('2026-12-01')) FROM numbers_mt(100000)
+SETTINGS max_block_size = 8192;
 
 INSERT INTO cib_risk.position_messages
-SELECT now64(3), gen_message(number + 1, toDate('2026-12-02')) FROM numbers_mt(100000);
+SELECT now64(3), gen_message(number + 1, toDate('2026-12-02')) FROM numbers_mt(100000)
+SETTINGS max_block_size = 8192;
 
 SELECT as_of_date, sum(trades) AS trades, round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 2) AS var_99_m_usd
 FROM cib_risk.book_risk

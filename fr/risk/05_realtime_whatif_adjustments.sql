@@ -26,14 +26,14 @@ SYSTEM WAIT VIEW cib_risk.intraday_feed;
 SELECT
     now()                                                     AS asked_at,
     sum(trades)                                               AS live_trades,
-    live_trades - 2000000                                     AS intraday_trades,
+    live_trades - 1000000                                     AS intraday_trades,
     round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 3)    AS var_99_m_usd,
     round(risk_es(sumForEach(pnl_vector), 0.975) / 1e6, 3)    AS es_975_m_usd,
     round(sum(delta_usd) / 1e6, 2)                            AS net_delta_m_usd
 FROM cib_risk.book_risk
 WHERE as_of_date = '2026-12-04';
 -- À observer : le nombre de trades augmente de 2 000 toutes les 10 secondes et les mesures bougent, alors que
--- la requête lit toujours quelques centaines de lignes. Rien n'est recalculé à partir des 2 millions de positions.
+-- la requête lit toujours quelques centaines de lignes. Rien n'est recalculé à partir du million de positions.
 
 --  Quelle est la fraîcheur de chaque couche ? L'âge du dernier message, et où il en est.
 SELECT
@@ -41,7 +41,7 @@ SELECT
     dateDiff('second', last_message_received, now())                                                               AS seconds_ago,
     (SELECT count() FROM cib_risk.position_messages WHERE JSONExtractUInt(payload, 'trade_id') >= 50000000)        AS bronze_intraday,
     (SELECT count() FROM cib_risk.market_risk_positions WHERE as_of_date = '2026-12-04' AND trade_id >= 50000000)  AS silver_intraday,
-    (SELECT sum(trades) FROM cib_risk.book_risk WHERE as_of_date = '2026-12-04') - 2000000                         AS gold_intraday;
+    (SELECT sum(trades) FROM cib_risk.book_risk WHERE as_of_date = '2026-12-04') - 1000000                         AS gold_intraday;
 -- À observer : les trois comptes sont égaux (relancer si un lot est arrivé entre-temps).
 -- Un message est dans les KPIs dès sa réception.
 
@@ -82,7 +82,7 @@ LIMIT 10;
 -- VaR de la banque qu'ils ont causée. C'est la courbe que trace un dashboard.
 
 
--- ÉTAPE 2 · Amendements et annulations : 250 000 d'un coup
+-- ÉTAPE 2 · Amendements et annulations : 125 000 d'un coup
 --  Silver est un ReplacingMergeTree : pour un trade (une clé de tri) la ligne au version_ts le plus
 --  élevé l'emporte, et une ligne gagnante avec is_deleted = 1 signifie que le trade est annulé.
 --  Gold est une somme courante, il faut donc lui dire quoi retirer. Chaque changement arrive ainsi comme
@@ -95,19 +95,19 @@ SELECT count() AS live_positions, round(risk_var(sumForEach(pnl_vector), 0.99) /
 FROM cib_risk.market_risk_positions FINAL
 WHERE as_of_date = '2026-12-03';
 
---  Un trade sur huit est touché : 200 000 sont augmentés de 15 %, 50 000 sont annulés.
+--  Un trade sur huit est touché : 100 000 sont augmentés de 15 %, 25 000 sont annulés.
 INSERT INTO cib_risk.market_risk_positions
---  les images avant : 250 000 lignes qui retirent les anciennes versions
+--  les images avant : 125 000 lignes qui retirent les anciennes versions
 SELECT * REPLACE (now64(3) AS version_ts, 1 AS is_deleted)
-FROM (SELECT * FROM cib_risk.market_risk_positions FINAL WHERE as_of_date = '2026-12-03' AND trade_id <= 2000000 AND trade_id % 8 = 3)
+FROM (SELECT * FROM cib_risk.market_risk_positions FINAL WHERE as_of_date = '2026-12-03' AND trade_id <= 1000000 AND trade_id % 8 = 3)
 UNION ALL
---  les images après : 200 000 trades amendés, une milliseconde plus tard
+--  les images après : 100 000 trades amendés, une milliseconde plus tard
 SELECT * REPLACE (round(notional_usd * 1.15, -3) AS notional_usd, round(delta_usd * 1.15, 2) AS delta_usd,
                   round(vega_usd * 1.15, 2) AS vega_usd, round(curvature_usd * 1.15, 2) AS curvature_usd,
                   arrayMap(x -> toFloat32(round(x * 1.15)), pnl_vector) AS pnl_vector,
                   now64(3) + INTERVAL 1 MILLISECOND AS version_ts)
 FROM cib_risk.market_risk_positions FINAL
-WHERE as_of_date = '2026-12-03' AND trade_id <= 2000000 AND trade_id % 8 = 3 AND trade_id % 40 != 3;
+WHERE as_of_date = '2026-12-03' AND trade_id <= 1000000 AND trade_id % 8 = 3 AND trade_id % 40 != 3;
 
 --  Ce que contient silver maintenant : les anciennes versions sont encore là jusqu'à la fusion des parts.
 SELECT is_deleted, count() AS rows_stored, uniqExact(trade_id) AS trades
@@ -130,7 +130,7 @@ UNION ALL
 SELECT 'silver, without FINAL (wrong)', count(), round(sum(notional_usd) / 1e9, 1), round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 3)
 FROM cib_risk.market_risk_positions
 WHERE as_of_date = '2026-12-03';
--- À observer : 1 950 000 positions vivantes et la même VaR depuis silver avec FINAL et depuis
+-- À observer : 975 000 positions vivantes et la même VaR depuis silver avec FINAL et depuis
 -- gold. Sans FINAL, silver compte toutes les versions : au niveau position, toujours lire avec FINAL.
 -- Deux choses à garder en tête :
 --   - c'est l'image avant qui garde gold juste. Une nouvelle version envoyée seule s'ajouterait à
@@ -159,7 +159,8 @@ CREATE OR REPLACE TABLE cib_risk.book_risk_staging AS cib_risk.book_risk_agg;
 
 --  Le nouveau run : les mêmes trades plus 20 000 bookings tardifs.
 INSERT INTO cib_risk.positions_staging
-SELECT untuple(p) FROM (SELECT gen_position(number + 1, toDate('2026-11-30')) AS p FROM numbers_mt(2020000));
+SELECT untuple(p) FROM (SELECT gen_position(number + 1, toDate('2026-11-30')) AS p FROM numbers_mt(1020000))
+SETTINGS max_block_size = 8192;
 
 INSERT INTO cib_risk.book_risk_staging
 SELECT as_of_date, legal_entity, business_line, desk, book, risk_factor_class,
@@ -173,7 +174,7 @@ ALTER TABLE cib_risk.book_risk_agg         REPLACE PARTITION '2026-11-30' FROM c
 SELECT sum(trades) AS trades, round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 3) AS var_99_m_usd
 FROM cib_risk.book_risk
 WHERE as_of_date = '2026-11-30';
--- À observer : 2 020 000 trades. L'échange lui-même prend quelques millisecondes : il déplace des fichiers.
+-- À observer : 1 020 000 trades. L'échange lui-même prend quelques millisecondes : il déplace des fichiers.
 -- Les deux mêmes instructions reconstruisent gold depuis silver FINAL si les deux divergent un jour.
 
 

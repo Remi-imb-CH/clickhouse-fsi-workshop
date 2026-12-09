@@ -26,14 +26,14 @@ SYSTEM WAIT VIEW cib_risk.intraday_feed;
 SELECT
     now()                                                     AS asked_at,
     sum(trades)                                               AS live_trades,
-    live_trades - 2000000                                     AS intraday_trades,
+    live_trades - 1000000                                     AS intraday_trades,
     round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 3)    AS var_99_m_usd,
     round(risk_es(sumForEach(pnl_vector), 0.975) / 1e6, 3)    AS es_975_m_usd,
     round(sum(delta_usd) / 1e6, 2)                            AS net_delta_m_usd
 FROM cib_risk.book_risk
 WHERE as_of_date = '2026-12-04';
 -- What to look for: the trade count grows by 2,000 every 10 seconds and the measures move, while
--- the query still reads a few hundred rows. Nothing is recomputed from the 2 million positions.
+-- the query still reads a few hundred rows. Nothing is recomputed from the 1 million positions.
 
 --  How fresh is each layer? The age of the last message, and where it is now.
 SELECT
@@ -41,7 +41,7 @@ SELECT
     dateDiff('second', last_message_received, now())                                                               AS seconds_ago,
     (SELECT count() FROM cib_risk.position_messages WHERE JSONExtractUInt(payload, 'trade_id') >= 50000000)        AS bronze_intraday,
     (SELECT count() FROM cib_risk.market_risk_positions WHERE as_of_date = '2026-12-04' AND trade_id >= 50000000)  AS silver_intraday,
-    (SELECT sum(trades) FROM cib_risk.book_risk WHERE as_of_date = '2026-12-04') - 2000000                         AS gold_intraday;
+    (SELECT sum(trades) FROM cib_risk.book_risk WHERE as_of_date = '2026-12-04') - 1000000                         AS gold_intraday;
 -- What to look for: the three counts are equal (run it again if a batch landed in between).
 -- A message is in the KPIs as soon as it is received.
 
@@ -82,7 +82,7 @@ LIMIT 10;
 -- bank VaR they caused. This is the curve a dashboard draws.
 
 
--- STEP 2 · Amendments and cancellations: 250,000 of them
+-- STEP 2 · Amendments and cancellations: 125,000 of them
 --  Silver is a ReplacingMergeTree: for one trade (one sorting key) the row with the highest
 --  version_ts wins, and a winning row with is_deleted = 1 means the trade is cancelled.
 --  Gold is a running sum, so it must be told what to take out. Every change therefore arrives as
@@ -95,19 +95,19 @@ SELECT count() AS live_positions, round(risk_var(sumForEach(pnl_vector), 0.99) /
 FROM cib_risk.market_risk_positions FINAL
 WHERE as_of_date = '2026-12-03';
 
---  One trade in eight is touched: 200,000 are resized by +15%, 50,000 are cancelled.
+--  One trade in eight is touched: 100,000 are resized by +15%, 25,000 are cancelled.
 INSERT INTO cib_risk.market_risk_positions
---  the before images: 250,000 rows that take the old versions out
+--  the before images: 125,000 rows that take the old versions out
 SELECT * REPLACE (now64(3) AS version_ts, 1 AS is_deleted)
-FROM (SELECT * FROM cib_risk.market_risk_positions FINAL WHERE as_of_date = '2026-12-03' AND trade_id <= 2000000 AND trade_id % 8 = 3)
+FROM (SELECT * FROM cib_risk.market_risk_positions FINAL WHERE as_of_date = '2026-12-03' AND trade_id <= 1000000 AND trade_id % 8 = 3)
 UNION ALL
---  the after images: 200,000 amended trades, one millisecond later
+--  the after images: 100,000 amended trades, one millisecond later
 SELECT * REPLACE (round(notional_usd * 1.15, -3) AS notional_usd, round(delta_usd * 1.15, 2) AS delta_usd,
                   round(vega_usd * 1.15, 2) AS vega_usd, round(curvature_usd * 1.15, 2) AS curvature_usd,
                   arrayMap(x -> toFloat32(round(x * 1.15)), pnl_vector) AS pnl_vector,
                   now64(3) + INTERVAL 1 MILLISECOND AS version_ts)
 FROM cib_risk.market_risk_positions FINAL
-WHERE as_of_date = '2026-12-03' AND trade_id <= 2000000 AND trade_id % 8 = 3 AND trade_id % 40 != 3;
+WHERE as_of_date = '2026-12-03' AND trade_id <= 1000000 AND trade_id % 8 = 3 AND trade_id % 40 != 3;
 
 --  What silver holds now: the old versions are still there until the parts merge.
 SELECT is_deleted, count() AS rows_stored, uniqExact(trade_id) AS trades
@@ -130,7 +130,7 @@ UNION ALL
 SELECT 'silver, without FINAL (wrong)', count(), round(sum(notional_usd) / 1e9, 1), round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 3)
 FROM cib_risk.market_risk_positions
 WHERE as_of_date = '2026-12-03';
--- What to look for: 1,950,000 live positions and the same VaR from silver with FINAL and from
+-- What to look for: 975,000 live positions and the same VaR from silver with FINAL and from
 -- gold. Without FINAL, silver counts every version: at position level, always read with FINAL.
 -- Two things to keep in mind:
 --   - the before image is what keeps gold right. A new version sent alone would be added on top
@@ -159,7 +159,8 @@ CREATE OR REPLACE TABLE cib_risk.book_risk_staging AS cib_risk.book_risk_agg;
 
 --  The new run: the same trades plus 20,000 late bookings.
 INSERT INTO cib_risk.positions_staging
-SELECT untuple(p) FROM (SELECT gen_position(number + 1, toDate('2026-11-30')) AS p FROM numbers_mt(2020000));
+SELECT untuple(p) FROM (SELECT gen_position(number + 1, toDate('2026-11-30')) AS p FROM numbers_mt(1020000))
+SETTINGS max_block_size = 8192;
 
 INSERT INTO cib_risk.book_risk_staging
 SELECT as_of_date, legal_entity, business_line, desk, book, risk_factor_class,
@@ -173,7 +174,7 @@ ALTER TABLE cib_risk.book_risk_agg         REPLACE PARTITION '2026-11-30' FROM c
 SELECT sum(trades) AS trades, round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 3) AS var_99_m_usd
 FROM cib_risk.book_risk
 WHERE as_of_date = '2026-11-30';
--- What to look for: 2,020,000 trades. The swap itself takes milliseconds: it moves files.
+-- What to look for: 1,020,000 trades. The swap itself takes milliseconds: it moves files.
 -- The same two statements rebuild gold from silver FINAL if the two ever disagree.
 
 
