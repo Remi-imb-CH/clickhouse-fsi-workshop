@@ -71,7 +71,7 @@ Les deux vues matérialisées s'exécutent dans l'INSERT : quand un INSERT dans 
 | `03_var_es_at_any_level.sql` | 20 min | VaR et ES à tout niveau avec `sumForEach`, sous-totaux, diversification, VaR incrémentale et composante, ouverture des scénarios, window functions. Optionnel : sensibilités par classe de risque |
 | `04_scale.sql` | 15 min | 10 millions de positions en une instruction ; les mêmes questions depuis silver et depuis gold, mesurées dans le query log |
 | `05_realtime_whatif_adjustments.sql` | 20 min | KPIs live sur un flux de 10 secondes, 250 000 amendements avec `ReplacingMergeTree` et `FINAL`, what-if à la requête. Optionnel : re-run d'une date, ajustements de sign-off |
-| `06_serving_and_security.sql` | 10 min | Limites, une vue paramétrée comme couche sémantique, `ASOF JOIN` pour la limite en vigueur à une date, row policies |
+| `06_serving_and_security.sql` | 10 min | Limites, une vue comme couche sémantique, `ASOF JOIN` pour la limite en vigueur à une date, row policies |
 | `07_agent.md` | optionnel | Un agent ClickHouse au-dessus des vues, et une application construite à partir d'un prompt |
 
 **Session de deux heures :** 85 minutes de hands-on (les durées ci-dessus) et 35 minutes de slides. Les étapes marquées `(optionnel)` et `07_agent.md` sont pour après. Lancer l'`INSERT` en masse de `04_scale.sql` dès le début de la partie 4 : il tourne quelques minutes.
@@ -103,7 +103,7 @@ Deux détails qui comptent :
 | Rechargement d'une date | `REPLACE PARTITION` atomique | 5 |
 | Branche, what-if | Calculé à la requête sur gold ; pas de branches | 5 |
 | Ajustement de sign-off | Une ligne de plus dans une table d'ajustements, fusionnée par une vue | 5 |
-| Mesures nommées, habilitations | Vues, vues paramétrées ; row policies | 6 |
+| Mesures nommées, habilitations | Vues ; row policies | 6 |
 
 ## Ce que ClickHouse ne fournit pas d'emblée
 
@@ -125,7 +125,7 @@ Sources : [DirectQuery sur ClickHouse](https://docs.activeviam.com/engine/java-s
 
 ## Volume
 
-Le périmètre complet fait 10 millions de positions : 2,5 milliards de PnL de scénario et environ 5 Gio, soit à peu près 500 octets par position. Pour aller à 100 millions de lignes et plus, ajouter des dates d'arrêté ou augmenter le nombre de trades par date dans `04_scale.sql` : le générateur et le stockage sont linéaires. Pour 1 000 scénarios au lieu de 250, voir le commentaire au-dessus de `cib_risk.generate_positions` dans `00_setup.sql`.
+Le périmètre complet fait 10 millions de positions : 2,5 milliards de PnL de scénario et environ 5 Gio, soit à peu près 500 octets par position. Pour aller à 100 millions de lignes et plus, ajouter des dates d'arrêté ou augmenter le nombre de trades par date dans `04_scale.sql` : le générateur et le stockage sont linéaires. Pour 1 000 scénarios au lieu de 250, voir le commentaire au-dessus des générateurs dans `00_setup.sql`.
 
 ## Conventions utilisées
 

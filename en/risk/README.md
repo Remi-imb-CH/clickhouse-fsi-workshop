@@ -69,7 +69,7 @@ Run them in order in the SQL console of a ClickHouse Cloud service (or any recen
 | `03_var_es_at_any_level.sql` | 20 min | VaR and ES at any level with `sumForEach`, sub-totals, diversification, incremental and component VaR, scenario drill-down, window functions. Optional: sensitivities by risk class |
 | `04_scale.sql` | 15 min | 10 million positions in one statement; the same questions from silver and from gold, measured from the query log |
 | `05_realtime_whatif_adjustments.sql` | 20 min | Live KPIs on a 10-second feed, 250,000 amendments with `ReplacingMergeTree` and `FINAL`, what-if at query time. Optional: re-run of a date, sign-off adjustments |
-| `06_serving_and_security.sql` | 10 min | Limits, a parameterized view as semantic layer, `ASOF JOIN` for the limit in force on a date, row policies |
+| `06_serving_and_security.sql` | 10 min | Limits, a view as semantic layer, `ASOF JOIN` for the limit in force on a date, row policies |
 | `07_agent.md` | optional | A ClickHouse agent on top of the views, and an app built from one prompt |
 
 **Two-hour session:** 85 minutes of hands-on (the times above) and 35 minutes of slides. Steps marked `(optional)` and `07_agent.md` are for afterwards. Start the bulk `INSERT` of `04_scale.sql` as soon as part 4 begins: it runs for a few minutes.
@@ -101,7 +101,7 @@ Two details that matter:
 | Reload of a date | Atomic `REPLACE PARTITION` | 5 |
 | Branch, what-if | Computed at query time on gold; no branches | 5 |
 | Sign-off adjustment | One more row in an adjustments table, merged in a view | 5 |
-| Named measures, entitlements | Views, parameterized views; row policies | 6 |
+| Named measures, entitlements | Views; row policies | 6 |
 
 ## What ClickHouse does not give you out of the box
 
@@ -123,7 +123,7 @@ Sources: [DirectQuery on ClickHouse](https://docs.activeviam.com/engine/java-sdk
 
 ## Scale
 
-The full scope is 10 million positions: 2.5 billion scenario PnLs and about 5 GiB, roughly 500 bytes per position. To go to 100 million rows and more, add as-of dates or raise the number of trades per date in `04_scale.sql`: the generator and the storage are linear. For 1,000 scenarios instead of 250, see the comment above `cib_risk.generate_positions` in `00_setup.sql`.
+The full scope is 10 million positions: 2.5 billion scenario PnLs and about 5 GiB, roughly 500 bytes per position. To go to 100 million rows and more, add as-of dates or raise the number of trades per date in `04_scale.sql`: the generator and the storage are linear. For 1,000 scenarios instead of 250, see the comment above the generators in `00_setup.sql`.
 
 ## Conventions used
 

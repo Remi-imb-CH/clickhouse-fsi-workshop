@@ -25,7 +25,7 @@ COMMENT 'BRONZE · Raw messages of the risk engine, one per position. Kept 30 da
 
 --  What one message looks like:
 SELECT substring(payload, 1, 420) AS start_of_one_message, length(payload) AS bytes
-FROM cib_risk.generate_messages(as_of = '2026-11-30', first_trade = 1, trades = 1);
+FROM (SELECT gen_message(1, toDate('2026-11-30')) AS payload);
 
 
 -- STEP 2 · Silver: one typed row per position
@@ -165,7 +165,7 @@ GROUP BY as_of_date, legal_entity, business_line, desk, book, risk_factor_class;
 -- STEP 4 · Send a first run: 100,000 messages for 2026-11-30
 --  Only bronze is written to. Silver and gold are filled by the two views, inside this INSERT.
 INSERT INTO cib_risk.position_messages
-SELECT * FROM cib_risk.generate_messages(as_of = '2026-11-30', first_trade = 1, trades = 100000);
+SELECT now64(3), gen_message(number + 1, toDate('2026-11-30')) FROM numbers_mt(100000);
 
 SELECT *
 FROM
@@ -205,10 +205,10 @@ ORDER BY var_99_m_usd DESC;
 
 -- STEP 6 · Send the next two days, and watch the layers fill
 INSERT INTO cib_risk.position_messages
-SELECT * FROM cib_risk.generate_messages(as_of = '2026-12-01', first_trade = 1, trades = 100000);
+SELECT now64(3), gen_message(number + 1, toDate('2026-12-01')) FROM numbers_mt(100000);
 
 INSERT INTO cib_risk.position_messages
-SELECT * FROM cib_risk.generate_messages(as_of = '2026-12-02', first_trade = 1, trades = 100000);
+SELECT now64(3), gen_message(number + 1, toDate('2026-12-02')) FROM numbers_mt(100000);
 
 SELECT as_of_date, sum(trades) AS trades, round(risk_var(sumForEach(pnl_vector), 0.99) / 1e6, 2) AS var_99_m_usd
 FROM cib_risk.book_risk
@@ -220,11 +220,9 @@ ORDER BY as_of_date;
 INSERT INTO cib_risk.position_messages (received_at, payload)
 SELECT now64(3), 'this is not a JSON message'
 UNION ALL
-SELECT now64(3), replaceOne(payload, '"book":"', '"book":"Unknown ')
-FROM cib_risk.generate_messages(as_of = '2026-12-02', first_trade = 9000001, trades = 1)
+SELECT now64(3), replaceOne(gen_message(9000001, toDate('2026-12-02')), '"book":"', '"book":"Unknown ')
 UNION ALL
-SELECT now64(3), replaceOne(payload, '"pnl_vector":[', '"pnl_vector":[0,0,')
-FROM cib_risk.generate_messages(as_of = '2026-12-02', first_trade = 9000002, trades = 1);
+SELECT now64(3), replaceOne(gen_message(9000002, toDate('2026-12-02')), '"pnl_vector":[', '"pnl_vector":[0,0,');
 
 SELECT reason, substring(payload, 1, 70) AS start_of_payload
 FROM cib_risk.rejected_messages

@@ -13,6 +13,7 @@
 --
 --  Rien n'est téléchargé : chaque ligne est générée en SQL à partir de hash de l'identifiant du
 --  trade, donc la génération est déterministe et chaque participant obtient les mêmes chiffres.
+--  Le fichier n'a aucun paramètre de requête : si la console en demande un, ce n'est pas le bon fichier.
 
 CREATE DATABASE IF NOT EXISTS cib_risk;
 
@@ -204,72 +205,82 @@ LAYOUT(FLAT()) LIFETIME(0);
 --    - vecteur de PnL : delta x choc + curvature x (choc^2 - typique^2) + vega x choc de vol + une part propre
 --      au trade, dans chacun des 250 scénarios. Pour 1 000 scénarios, générer 1 004 chocs en
 --      section 3 et remplacer 250 par 1000 ci-dessous.
-CREATE OR REPLACE VIEW cib_risk.generate_positions AS
-WITH
-    {first_trade:UInt64} + number                                                  AS t,
-    toDate({as_of:String})                                                         AS d,
-    risk_off(d)                                                                    AS o,
-    risk_unif(cityHash64(t, 'line'))                                               AS u_line,
-    risk_unif(cityHash64(t, 'desk'))                                               AS u_desk,
-    risk_unif(cityHash64(t, 'entity'))                                             AS u_entity,
-    toUInt16(  25 * multiIf(u_line < 0.34, 0, u_line < 0.60, 1, u_line < 0.86, 2, 3)
-             +  5 * multiIf(u_desk < 0.32, 0, u_desk < 0.57, 1, u_desk < 0.77, 2, u_desk < 0.91, 3, 4)
-             +      multiIf(u_entity < 0.38, 0, u_entity < 0.64, 1, u_entity < 0.82, 2, u_entity < 0.93, 3, 4)) AS b,
-    dictGet('cib_risk.dict_book', 'class_idx', b)                                  AS main_class,
-    dictGet('cib_risk.dict_book', 'instruments', b)                                AS instrs,
-    risk_unif(cityHash64(t, 'instrument'))                                         AS u_instr,
-    multiIf(u_instr < 0.45, 1, u_instr < 0.72, 2, 3)                               AS i_instr,
-    i_instr = 3                                                                    AS is_option,
-    --  quatre trades sur cinq portent la classe de risque principale de leur desk, le cinquième une autre
-    if(cityHash64(t, 'cross') % 5 = 0, toUInt8(cityHash64(t, 'class') % 5), main_class) AS c,
-    toUInt16(c * 100 + 1 + toUInt16(100 * pow(risk_unif(cityHash64(t, 'factor')), 1.5))) AS rf,
-    dictGet('cib_risk.dict_risk_factor', 'daily_vol_pct', rf)                      AS vol,
-    round(exp(14.7 + 1.1 * risk_norm(cityHash64(t, 'size'))), -3)                  AS notional,
-    --  un desk penche d'un côté sur sa classe principale : 56 % de ses trades vont dans son sens
-    if(cityHash64(t, 'side') % 100 < 50 + 6 * dictGet('cib_risk.dict_book', 'direction', b) * (c = main_class), 1, -1) AS side,
-    round(side * notional * 0.01 * (0.0012 + 0.011 * risk_unif(cityHash64(t, 'delta')))
-          * (1 + 0.03 * risk_norm(cityHash64(t, d, 'drift')))                       -- le trade dérive un peu chaque jour
-          * (1 + 0.10 * risk_norm(cityHash64(b, d, 'book drift'))), 2)             -- et son book est renforcé ou allégé
-                                                                                   AS delta,
-    round(is_option * notional * 0.0001 * risk_norm(cityHash64(t, 'vega')), 2)     AS vega,
-    round(is_option * abs(delta) * 0.12 * if(cityHash64(t, 'gamma') % 3 = 0, -1, 1), 2) AS curvature,
-    0.4 * abs(delta) * vol                                                         AS specific
-SELECT
-    d                                                                              AS as_of_date,
-    dictGet('cib_risk.dict_book', 'legal_entity', b)                               AS legal_entity,
-    dictGet('cib_risk.dict_book', 'business_line', b)                              AS business_line,
-    dictGet('cib_risk.dict_book', 'desk', b)                                       AS desk,
-    dictGet('cib_risk.dict_book', 'book', b)                                       AS book,
-    concat('CP', leftPad(toString(1 + toUInt32(5000 * pow(risk_unif(cityHash64(t, 'cpty')), 2))), 5, '0')) AS counterparty_id,
-    t                                                                              AS trade_id,
-    dictGet('cib_risk.dict_book', 'asset_class', b)                                AS asset_class,
-    instrs[i_instr]                                                                AS instrument,
-    ['USD', 'EUR', 'GBP', 'JPY', 'CHF', 'CAD', 'AUD', 'HKD', 'SGD', 'CNH']
-        [1 + toUInt8(10 * pow(risk_unif(cityHash64(t, 'ccy')), 2.4))]              AS currency,
-    ['GIRR', 'CSR', 'EQ', 'FX', 'COMM'][c + 1]                                     AS risk_factor_class,
-    rf                                                                             AS risk_factor_id,
-    notional                                                                       AS notional_usd,
-    round(notional * 0.02 * risk_norm(cityHash64(t, d, 'mtm')), 2)                 AS mtm_usd,
-    delta                                                                          AS delta_usd,
-    vega                                                                           AS vega_usd,
-    curvature                                                                      AS curvature_usd,
-    arrayMap((m, v, a) -> toFloat32(round(delta * m + curvature * (m * m - vol * vol) + vega * v + specific * risk_norm(cityHash64(t, a)))),
-             arraySlice(dictGet('cib_risk.dict_risk_factor', 'shocks', rf), 1 + o, 250),
-             arraySlice(dictGet('cib_risk.dict_risk_factor', 'vol_shocks', rf), 1 + o, 250),
-             range(1 + o, 251 + o))                                                AS pnl_vector,
-    toDateTime64(d, 3) + INTERVAL 18 HOUR                                          AS version_ts,
-    toUInt8(0)                                                                     AS is_deleted
-FROM numbers_mt({trades:UInt64})
-SETTINGS max_block_size = 8192;
+--  Les générateurs sont de simples fonctions SQL de l'identifiant du trade (t) et de la date d'arrêté (d).
 
---  Les mêmes positions en messages JSON, comme un moteur de risque les publie (le chemin streaming).
-CREATE OR REPLACE VIEW cib_risk.generate_messages AS
-SELECT
-    now64(3)  AS received_at,
-    formatRowNoNewline('JSONEachRow', as_of_date, legal_entity, business_line, desk, book, counterparty_id, trade_id,
-              asset_class, instrument, currency, risk_factor_class, risk_factor_id,
-              notional_usd, mtm_usd, delta_usd, vega_usd, curvature_usd, pnl_vector, is_deleted) AS payload
-FROM cib_risk.generate_positions(as_of = {as_of:String}, first_trade = {first_trade:UInt64}, trades = {trades:UInt64});
+--  Le book d'un trade : business line, puis desk, puis entité légale, chacun avec ses propres poids.
+CREATE OR REPLACE FUNCTION gen_book AS (t) ->
+    toUInt16(  25 * multiIf(risk_unif(cityHash64(t, 'line')) < 0.34, 0, risk_unif(cityHash64(t, 'line')) < 0.60, 1, risk_unif(cityHash64(t, 'line')) < 0.86, 2, 3)
+             +  5 * multiIf(risk_unif(cityHash64(t, 'desk')) < 0.32, 0, risk_unif(cityHash64(t, 'desk')) < 0.57, 1, risk_unif(cityHash64(t, 'desk')) < 0.77, 2, risk_unif(cityHash64(t, 'desk')) < 0.91, 3, 4)
+             +      multiIf(risk_unif(cityHash64(t, 'entity')) < 0.38, 0, risk_unif(cityHash64(t, 'entity')) < 0.64, 1, risk_unif(cityHash64(t, 'entity')) < 0.82, 2, risk_unif(cityHash64(t, 'entity')) < 0.93, 3, 4));
+
+--  Sa classe de risque : quatre trades sur cinq portent la classe principale de leur desk, le cinquième une autre.
+CREATE OR REPLACE FUNCTION gen_class AS (t) ->
+    if(cityHash64(t, 'cross') % 5 = 0, toUInt8(cityHash64(t, 'class') % 5), dictGet('cib_risk.dict_book', 'class_idx', gen_book(t)));
+
+--  Son facteur de risque, dans la classe de risque (certains facteurs sont plus traités que d'autres).
+CREATE OR REPLACE FUNCTION gen_factor AS (t) ->
+    toUInt16(gen_class(t) * 100 + 1 + toUInt16(100 * pow(risk_unif(cityHash64(t, 'factor')), 1.5)));
+
+--  Son instrument : 1 ou 2 sont des instruments linéaires du desk, 3 est une option.
+CREATE OR REPLACE FUNCTION gen_instrument AS (t) ->
+    multiIf(risk_unif(cityHash64(t, 'instrument')) < 0.45, 1, risk_unif(cityHash64(t, 'instrument')) < 0.72, 2, 3);
+
+CREATE OR REPLACE FUNCTION gen_notional AS (t) ->
+    round(exp(14.7 + 1.1 * risk_norm(cityHash64(t, 'size'))), -3);
+
+--  Delta. Un desk penche d'un côté sur sa classe principale : 56 % de ses trades vont dans son sens.
+--  Le trade dérive un peu chaque jour, et son book est renforcé ou allégé.
+CREATE OR REPLACE FUNCTION gen_delta AS (t, d) ->
+    round(  if(cityHash64(t, 'side') % 100 < 50 + 6 * dictGet('cib_risk.dict_book', 'direction', gen_book(t))
+                                                    * (gen_class(t) = dictGet('cib_risk.dict_book', 'class_idx', gen_book(t))), 1, -1)
+          * gen_notional(t) * 0.01 * (0.0012 + 0.011 * risk_unif(cityHash64(t, 'delta')))
+          * (1 + 0.03 * risk_norm(cityHash64(t, d, 'drift')))
+          * (1 + 0.10 * risk_norm(cityHash64(gen_book(t), d, 'book drift'))), 2);
+
+CREATE OR REPLACE FUNCTION gen_vega AS (t) ->
+    round((gen_instrument(t) = 3) * gen_notional(t) * 0.0001 * risk_norm(cityHash64(t, 'vega')), 2);
+
+CREATE OR REPLACE FUNCTION gen_curvature AS (t, d) ->
+    round((gen_instrument(t) = 3) * abs(gen_delta(t, d)) * 0.12 * if(cityHash64(t, 'gamma') % 3 = 0, -1, 1), 2);
+
+--  Le vecteur de PnL : les sensibilités appliquées aux chocs du facteur de risque, scénario par scénario.
+CREATE OR REPLACE FUNCTION gen_pnl_vector AS (t, d) ->
+    arrayMap((m, v, a) -> toFloat32(round(  gen_delta(t, d) * m
+                                          + gen_curvature(t, d) * (m * m - pow(dictGet('cib_risk.dict_risk_factor', 'daily_vol_pct', gen_factor(t)), 2))
+                                          + gen_vega(t) * v
+                                          + 0.4 * abs(gen_delta(t, d)) * dictGet('cib_risk.dict_risk_factor', 'daily_vol_pct', gen_factor(t)) * risk_norm(cityHash64(t, a)))),
+             arraySlice(dictGet('cib_risk.dict_risk_factor', 'shocks', gen_factor(t)), 1 + risk_off(d), 250),
+             arraySlice(dictGet('cib_risk.dict_risk_factor', 'vol_shocks', gen_factor(t)), 1 + risk_off(d), 250),
+             range(1 + risk_off(d), 251 + risk_off(d)));
+
+--  Une position : un tuple nommé avec les colonnes de cib_risk.market_risk_positions, dans l'ordre.
+--      INSERT INTO ... SELECT untuple(gen_position(number + 1, toDate('2026-11-30'))) FROM numbers_mt(100000)
+CREATE OR REPLACE FUNCTION gen_position AS (t, d) ->
+    CAST(tuple(
+        d,
+        dictGet('cib_risk.dict_book', 'legal_entity', gen_book(t)),
+        dictGet('cib_risk.dict_book', 'business_line', gen_book(t)),
+        dictGet('cib_risk.dict_book', 'desk', gen_book(t)),
+        dictGet('cib_risk.dict_book', 'book', gen_book(t)),
+        concat('CP', leftPad(toString(1 + toUInt32(5000 * pow(risk_unif(cityHash64(t, 'cpty')), 2))), 5, '0')),
+        toUInt32(t),
+        dictGet('cib_risk.dict_book', 'asset_class', gen_book(t)),
+        dictGet('cib_risk.dict_book', 'instruments', gen_book(t))[gen_instrument(t)],
+        ['USD', 'EUR', 'GBP', 'JPY', 'CHF', 'CAD', 'AUD', 'HKD', 'SGD', 'CNH'][1 + toUInt8(10 * pow(risk_unif(cityHash64(t, 'ccy')), 2.4))],
+        ['GIRR', 'CSR', 'EQ', 'FX', 'COMM'][gen_class(t) + 1],
+        gen_factor(t),
+        gen_notional(t),
+        round(gen_notional(t) * 0.02 * risk_norm(cityHash64(t, d, 'mtm')), 2),
+        gen_delta(t, d),
+        gen_vega(t),
+        gen_curvature(t, d),
+        gen_pnl_vector(t, d),
+        toDateTime64(d, 3) + INTERVAL 18 HOUR,
+        toUInt8(0)),
+    'Tuple(as_of_date Date, legal_entity String, business_line String, desk String, book String, counterparty_id String, trade_id UInt32, asset_class String, instrument String, currency String, risk_factor_class String, risk_factor_id UInt16, notional_usd Float64, mtm_usd Float64, delta_usd Float64, vega_usd Float64, curvature_usd Float64, pnl_vector Array(Float32), version_ts DateTime64(3), is_deleted UInt8)');
+
+--  La même position en message JSON, comme un moteur de risque la publie (le chemin streaming).
+CREATE OR REPLACE FUNCTION gen_message AS (t, d) -> toJSONString(gen_position(t, d));
 
 
 -- ---------------------------------------------------------------------
@@ -279,5 +290,5 @@ SELECT
     (SELECT count() FROM cib_risk.scenario) = 254 ? 'OK' : 'KO'                                      AS scenarios_254,
     (SELECT count() FROM cib_risk.risk_factor) = 500 ? 'OK' : 'KO'                                   AS risk_factors_500,
     (SELECT uniqExact(book) = 100 AND uniqExact(desk) = 20 FROM cib_risk.book_ref) ? 'OK' : 'KO'     AS books_100_desks_20,
-    (SELECT length(pnl_vector) FROM cib_risk.generate_positions(as_of = '2026-12-04', first_trade = 1, trades = 1)) = 250 ? 'OK' : 'KO' AS vectors_250,
-    (SELECT isValidJSON(payload) FROM cib_risk.generate_messages(as_of = '2026-12-04', first_trade = 1, trades = 1)) ? 'OK' : 'KO'      AS messages_are_json;
+    (SELECT length(gen_position(1, toDate('2026-12-04')).pnl_vector)) = 250 ? 'OK' : 'KO'             AS vectors_250,
+    (SELECT isValidJSON(gen_message(1, toDate('2026-12-04')))) ? 'OK' : 'KO'                        AS messages_are_json;

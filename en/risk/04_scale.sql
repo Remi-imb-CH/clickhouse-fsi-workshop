@@ -19,15 +19,15 @@
 --  To go to 100 million rows and more: add as-of dates (one more SELECT per date), or raise the
 --  number of trades per date. The cost is linear: about 500 bytes per position.
 INSERT INTO cib_risk.market_risk_positions
-SELECT * FROM cib_risk.generate_positions(as_of = '2026-11-30', first_trade = 100001, trades = 1900000)
+SELECT untuple(gen_position(number + 100001, toDate('2026-11-30'))) FROM numbers_mt(1900000)
 UNION ALL
-SELECT * FROM cib_risk.generate_positions(as_of = '2026-12-01', first_trade = 100001, trades = 1900000)
+SELECT untuple(gen_position(number + 100001, toDate('2026-12-01'))) FROM numbers_mt(1900000)
 UNION ALL
-SELECT * FROM cib_risk.generate_positions(as_of = '2026-12-02', first_trade = 100001, trades = 1900000)
+SELECT untuple(gen_position(number + 100001, toDate('2026-12-02'))) FROM numbers_mt(1900000)
 UNION ALL
-SELECT * FROM cib_risk.generate_positions(as_of = '2026-12-03', first_trade = 1, trades = 2000000)
+SELECT untuple(gen_position(number + 1, toDate('2026-12-03'))) FROM numbers_mt(2000000)
 UNION ALL
-SELECT * FROM cib_risk.generate_positions(as_of = '2026-12-04', first_trade = 1, trades = 2000000);
+SELECT untuple(gen_position(number + 1, toDate('2026-12-04'))) FROM numbers_mt(2000000);
 
 SELECT *
 FROM

@@ -42,7 +42,8 @@ How the data is organised
   pnl_vector, a vector of 250 scenario PnLs in USD. Use it for every VaR, ES or sensitivity
   question at book level or above.
 - cib_risk.book_risk_signed: the same vectors including sign-off adjustments.
-- cib_cib_risk.desk_report(as_of = '2026-12-04', confidence = 0.99): VaR, ES, limit and limit usage per desk.
+- cib_risk.desk_report: one row per as_of_date and desk with var_99_usd, es_975_usd, limit_usd and
+  limit_used_pct. Always filter on as_of_date.
 - cib_risk.market_risk_positions: position level (trade_id, counterparty_id, instrument, currency,
   sensitivities, pnl_vector). Always read it with FINAL and a filter on as_of_date; use it for
   questions gold cannot answer (counterparty, instrument, currency, one trade).
@@ -80,7 +81,7 @@ Ask again a minute later: the trade count has grown and the figures have moved.
 Check: step 1 of `05_realtime_whatif_adjustments.sql`.
 
 **Q2 · Which five desks are closest to their VaR limit today?**
-Check: `SELECT desk, limit_used_pct FROM cib_risk.desk_report(as_of = '2026-12-04', confidence = 0.99) ORDER BY limit_used_pct DESC LIMIT 5`.
+Check: `SELECT desk, limit_used_pct FROM cib_risk.desk_report WHERE as_of_date = '2026-12-04' ORDER BY limit_used_pct DESC LIMIT 5`.
 
 **Q3 · What is the diversification benefit between the four business lines on 2026-12-03?**
 The agent must compute four business-line VaRs and the bank VaR from summed vectors. If it adds VaR numbers to get the bank figure, the instructions were not pasted.
@@ -105,7 +106,7 @@ Build an interactive app called "Atlas CIB risk cockpit" for as-of date 2026-12-
    - the bank 99% VaR, 97.5% ES and trade count;
    - VaR, ES and trade count per legal entity, business line and desk;
    - the summed PnL vector of the bank (250 values) with the date of each scenario.
-   Query cib_risk.desk_report(as_of = '2026-12-04', confidence = 0.99) for limits.
+   Query cib_risk.desk_report WHERE as_of_date = '2026-12-04' for limits.
 2. Build one React app with:
    - the time of the data at the top;
    - three key figures: bank VaR, bank ES, number of trades;

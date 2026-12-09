@@ -40,36 +40,39 @@ SOURCE(CLICKHOUSE(QUERY 'SELECT desk, argMax(limit_usd, valid_from) AS limit_usd
 LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(MIN 60 MAX 120);
 
 
--- ÉTAPE 2 · Une vue paramétrée : le rapport par desk
---  La date d'arrêté et le niveau de confiance sont des paramètres de la vue.
+-- ÉTAPE 2 · Une vue comme contrat : le rapport par desk
+--  Une ligne par date d'arrêté et par desk, avec les mesures et la limite. Les clients filtrent sur la date.
 CREATE OR REPLACE VIEW cib_risk.desk_report AS
 SELECT
+    as_of_date,
     business_line,
     desk,
     sum(trades)                                                         AS trades,
     round(sum(notional_usd))                                            AS notional_usd,
     round(sum(delta_usd))                                               AS delta_usd,
-    round(risk_var(sumForEach(pnl_vector), {confidence:Float64}))       AS var_usd,
+    round(risk_var(sumForEach(pnl_vector), 0.99))                       AS var_99_usd,
     round(risk_es(sumForEach(pnl_vector), 0.975))                       AS es_975_usd,
     dictGet('cib_risk.dict_var_limit', 'limit_usd', tuple(desk))        AS limit_usd,
-    round(100 * var_usd / limit_usd, 1)                                 AS limit_used_pct
+    round(100 * var_99_usd / limit_usd, 1)                              AS limit_used_pct
 FROM cib_risk.book_risk
-WHERE as_of_date = {as_of:Date}
-GROUP BY business_line, desk;
+GROUP BY as_of_date, business_line, desk;
 
 --  Les desks les plus proches de leur limite, maintenant. Le flux intraday tourne toujours :
 --  lancer deux fois et les chiffres bougent.
-SELECT desk, trades, round(var_usd / 1e6, 2) AS var_99_m, round(limit_usd / 1e6, 2) AS limit_m, limit_used_pct,
+SELECT desk, trades, round(var_99_usd / 1e6, 2) AS var_99_m, round(limit_usd / 1e6, 2) AS limit_m, limit_used_pct,
        if(limit_used_pct >= 100, 'BREACH', if(limit_used_pct >= 90, 'WARNING', 'ok')) AS status
-FROM cib_risk.desk_report(as_of = '2026-12-04', confidence = 0.99)
+FROM cib_risk.desk_report
+WHERE as_of_date = '2026-12-04'
 ORDER BY limit_used_pct DESC
 LIMIT 10;
 
---  La même vue à un autre niveau de confiance et une autre date :
-SELECT business_line, round(sum(var_usd) / 1e6, 2) AS sum_of_desk_var_95_m
-FROM cib_risk.desk_report(as_of = '2026-12-03', confidence = 0.95)
+--  La même vue pour une autre date, regroupée par business line :
+SELECT business_line, sum(trades) AS trades, round(sum(delta_usd) / 1e6, 2) AS net_delta_m_usd, countIf(limit_used_pct >= 100) AS desks_in_breach
+FROM cib_risk.desk_report
+WHERE as_of_date = '2026-12-03'
 GROUP BY business_line
 ORDER BY business_line;
+-- À observer : le filtre sur la date est poussé dans la vue : seule cette date est lue.
 
 
 -- ÉTAPE 3 · ASOF JOIN : la limite en vigueur à chaque date d'arrêté
@@ -137,7 +140,7 @@ ORDER BY position;
 --
 --  Solutions :
 --  a) SELECT business_line, countIf(limit_used_pct >= 90) AS desks_above_90
---     FROM cib_risk.desk_report(as_of = '2026-12-04', confidence = 0.99) GROUP BY business_line ORDER BY desks_above_90 DESC;
+--     FROM cib_risk.desk_report WHERE as_of_date = '2026-12-04' GROUP BY business_line ORDER BY desks_above_90 DESC;
 --  b) ALTER TABLE cib_risk.var_limit UPDATE limit_usd = limit_usd * 1.2 WHERE desk = '<the desk>' AND valid_from = '2026-12-03';
 --     SYSTEM RELOAD DICTIONARY cib_risk.dict_var_limit;
 
@@ -145,8 +148,8 @@ ORDER BY position;
 -- POINT DE CONTRÔLE 6/6
 SELECT
     (SELECT count() FROM cib_risk.var_limit) = 40 ? 'OK' : 'KO'                                                     AS limits_40,
-    (SELECT count() FROM cib_risk.desk_report(as_of = '2026-12-04', confidence = 0.99)) = 20 ? 'OK' : 'KO'           AS desk_report_20,
-    (SELECT countIf(limit_used_pct >= 90) > 0 FROM cib_risk.desk_report(as_of = '2026-12-04', confidence = 0.99)) ? 'OK' : 'KO' AS some_desks_near_limit;
+    (SELECT count() FROM cib_risk.desk_report WHERE as_of_date = '2026-12-04') = 20 ? 'OK' : 'KO'                   AS desk_report_20,
+    (SELECT countIf(limit_used_pct >= 90) > 0 FROM cib_risk.desk_report WHERE as_of_date = '2026-12-04') ? 'OK' : 'KO' AS some_desks_near_limit;
 
 --  Quand le workshop est terminé :
 --  SYSTEM STOP VIEW cib_risk.intraday_feed;

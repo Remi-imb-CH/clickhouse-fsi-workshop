@@ -45,7 +45,8 @@ Comment les données sont organisées
   pnl_vector, un vecteur de 250 PnL de scénario en USD. À utiliser pour toute question de VaR,
   d'ES ou de sensibilité au niveau book ou au-dessus.
 - cib_risk.book_risk_signed : les mêmes vecteurs, ajustements de sign-off inclus.
-- cib_risk.desk_report(as_of = '2026-12-04', confidence = 0.99) : VaR, ES, limite et consommation de limite par desk.
+- cib_risk.desk_report : une ligne par as_of_date et par desk avec var_99_usd, es_975_usd, limit_usd et
+  limit_used_pct. Toujours filtrer sur as_of_date.
 - cib_risk.market_risk_positions : niveau position (trade_id, counterparty_id, instrument, currency,
   sensibilités, pnl_vector). Toujours la lire avec FINAL et un filtre sur as_of_date ; à utiliser
   pour les questions auxquelles gold ne répond pas (contrepartie, instrument, devise, un trade).
@@ -84,7 +85,7 @@ Reposer la question une minute plus tard : le nombre de trades a augmenté et le
 Vérification : étape 1 de `05_realtime_whatif_adjustments.sql`.
 
 **Q2 · Quels sont les cinq desks les plus proches de leur limite de VaR aujourd'hui ?**
-Vérification : `SELECT desk, limit_used_pct FROM cib_risk.desk_report(as_of = '2026-12-04', confidence = 0.99) ORDER BY limit_used_pct DESC LIMIT 5`.
+Vérification : `SELECT desk, limit_used_pct FROM cib_risk.desk_report WHERE as_of_date = '2026-12-04' ORDER BY limit_used_pct DESC LIMIT 5`.
 
 **Q3 · Quel est le bénéfice de diversification entre les quatre business lines au 2026-12-03 ?**
 L'agent doit calculer quatre VaR de business line et la VaR de la banque à partir de vecteurs sommés. S'il additionne des VaR pour obtenir le chiffre de la banque, les instructions n'ont pas été collées.
@@ -109,7 +110,7 @@ Construis une application interactive appelée « Atlas CIB risk cockpit » pour
    - la VaR 99 %, l'ES 97,5 % et le nombre de trades de la banque ;
    - VaR, ES et nombre de trades par entité légale, business line et desk ;
    - le vecteur de PnL sommé de la banque (250 valeurs) avec la date de chaque scénario.
-   Interroge cib_risk.desk_report(as_of = '2026-12-04', confidence = 0.99) pour les limites.
+   Interroge cib_risk.desk_report WHERE as_of_date = '2026-12-04' pour les limites.
 2. Construis une application React avec :
    - l'heure des données en haut ;
    - trois chiffres clés : VaR de la banque, ES de la banque, nombre de trades ;

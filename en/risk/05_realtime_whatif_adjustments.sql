@@ -16,8 +16,9 @@
 --  2,000 freshly priced trades for 2026-12-04, as JSON messages into bronze.
 CREATE MATERIALIZED VIEW IF NOT EXISTS cib_risk.intraday_feed
 REFRESH EVERY 10 SECOND APPEND TO cib_risk.position_messages AS
-SELECT received_at, payload
-FROM cib_risk.generate_messages(as_of = '2026-12-04', first_trade = 50000000 + (toUnixTimestamp(now()) % 1000000) * 2000, trades = 2000);
+SELECT now64(3) AS received_at,
+       gen_message(50000000 + (toUnixTimestamp(now()) % 1000000) * 2000 + number, toDate('2026-12-04')) AS payload
+FROM numbers(2000);
 
 SYSTEM WAIT VIEW cib_risk.intraday_feed;
 
@@ -158,7 +159,7 @@ CREATE OR REPLACE TABLE cib_risk.book_risk_staging AS cib_risk.book_risk_agg;
 
 --  The new run: the same trades plus 20,000 late bookings.
 INSERT INTO cib_risk.positions_staging
-SELECT * FROM cib_risk.generate_positions(as_of = '2026-11-30', first_trade = 1, trades = 2020000);
+SELECT untuple(gen_position(number + 1, toDate('2026-11-30'))) FROM numbers_mt(2020000);
 
 INSERT INTO cib_risk.book_risk_staging
 SELECT as_of_date, legal_entity, business_line, desk, book, risk_factor_class,
@@ -216,8 +217,8 @@ SETTINGS join_use_nulls = 1;
 --  Pre-trade check: what does one candidate trade add to the bank VaR?
 WITH
     (SELECT sumForEach(pnl_vector) FROM cib_risk.book_risk WHERE as_of_date = '2026-12-03')  AS bank_v,
-    (SELECT (arrayMap(x -> 200 * x, pnl_vector), instrument, 200 * notional_usd)
-     FROM cib_risk.generate_positions(as_of = '2026-12-03', first_trade = 90000001, trades = 1)) AS candidate
+    (SELECT (arrayMap(x -> 200 * x, p.pnl_vector), p.instrument, 200 * p.notional_usd)
+     FROM (SELECT gen_position(90000001, toDate('2026-12-03')) AS p)) AS candidate
 SELECT
     candidate.2                                                                         AS instrument,
     round(candidate.3 / 1e9, 2)                                                         AS notional_bn_usd,
